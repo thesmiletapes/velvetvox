@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 velvetvox-core = { path = "../velvetvox-core" }
+ringbuf.workspace = true
 eframe.workspace = true
 tray-icon.workspace = true
 
