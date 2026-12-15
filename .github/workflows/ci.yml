@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    name: Core (velvetvox-core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting (core)
+        run: cargo fmt -p velvetvox-core -- --check
+      - name: Run clippy (core)
+        run: cargo clippy -p velvetvox-core --all-targets -- -D warnings
+      - name: Run unit tests (core)
+        run: cargo test -p velvetvox-core
+
+  gui:
+    name: GUI & Windows Build (velvetvox-gui)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting (workspace)
+        run: cargo fmt --all -- --check
+      - name: Run clippy (gui + workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run tests (workspace)
+        run: cargo test --workspace
+
+  markdown:
+    name: Markdown Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run markdownlint-cli2
+        run: npx --yes markdownlint-cli2 "**/*.md"
