@@ -1,0 +1,17 @@
+[package]
+name = "velvetvox-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "velvetvox"
+path = "src/main.rs"
+
+[dependencies]
+velvetvox-core = { path = "../velvetvox-core" }
+eframe.workspace = true
+tray-icon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
