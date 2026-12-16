@@ -200,7 +200,7 @@ fn find_device(
     enumerator: &IMMDeviceEnumerator,
     flow: EDataFlow,
     preferred: Option<&str>,
-    fallback_hint: &str,
+    fallback_hints: &[&str],
     allow_system_default: bool,
 ) -> Option<(IMMDevice, AudioDeviceInfo)> {
     unsafe {
@@ -229,12 +229,14 @@ fn find_device(
             }
         }
 
-        let hint_lower = fallback_hint.to_lowercase();
-        if let Some(found) = entries
-            .iter()
-            .find(|(_, info)| info.name.to_lowercase().contains(&hint_lower))
-        {
-            return Some((found.0.clone(), found.1.clone()));
+        for hint in fallback_hints {
+            let hint_lower = hint.to_lowercase();
+            if let Some(found) = entries
+                .iter()
+                .find(|(_, info)| info.name.to_lowercase().contains(&hint_lower))
+            {
+                return Some((found.0.clone(), found.1.clone()));
+            }
         }
 
         if allow_system_default {
@@ -475,9 +477,10 @@ fn capture_loop(
         let gen_now = generation.load(Ordering::Relaxed);
         let inputs = list_devices(eCapture);
         let outputs = list_devices(eRender);
-        let vb_present = outputs
-            .iter()
-            .any(|d| d.name.to_lowercase().contains("cable input"));
+        let vb_present = outputs.iter().any(|d| {
+            let low = d.name.to_lowercase();
+            low.contains("cable input") || low.contains("vb-audio virtual cable")
+        });
 
         let pref_input = selection.lock().ok().and_then(|s| s.input_name.clone());
 
@@ -492,7 +495,7 @@ fn capture_loop(
             &enumerator,
             eCapture,
             pref_input.as_deref(),
-            DEFAULT_INPUT_HINT,
+            &[DEFAULT_INPUT_HINT],
             true,
         ) else {
             state.connected.store(false, Ordering::Relaxed);
@@ -635,7 +638,11 @@ fn render_loop(
             &enumerator,
             eRender,
             pref_out.as_deref(),
-            DEFAULT_OUTPUT_HINT,
+            &[
+                DEFAULT_OUTPUT_HINT,
+                "Динамики (VB-Audio Virtual Cable)",
+                "VB-Audio Virtual Cable",
+            ],
             false,
         );
 
@@ -884,7 +891,7 @@ fn monitor_loop(
             &enumerator,
             eRender,
             pref_mon.as_deref(),
-            DEFAULT_MONITOR_HINT,
+            &[DEFAULT_MONITOR_HINT],
             true,
         ) else {
             state.monitor_connected.store(false, Ordering::Relaxed);
