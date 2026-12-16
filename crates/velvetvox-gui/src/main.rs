@@ -29,7 +29,7 @@ use crate::ui::{
 };
 
 const WINDOW_WIDTH: f32 = 720.0;
-const INITIAL_HEIGHT: f32 = 430.0;
+const INITIAL_HEIGHT: f32 = 512.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewTab {
@@ -472,54 +472,57 @@ impl VelvetVoxApp {
             let gate_norm = ((-meters.gate_att_db) / 36.0).clamp(0.0, 1.0);
             let gr_norm = ((-meters.comp_gr_db) / 18.0).clamp(0.0, 1.0);
 
-            ui.columns(2, |cols| {
-                breeze_meter(
-                    &mut cols[0],
-                    "m_in",
-                    "Вход",
-                    in_norm,
-                    &format!("{:>5.1} dB", meters.input_db),
-                    BREEZE_BLUE,
-                    false,
-                    "Уровень исходного сигнала с микрофона до обработки",
-                );
-                breeze_meter(
-                    &mut cols[1],
-                    "m_out",
-                    "Выход",
-                    out_norm,
-                    &format!("{:>5.1} dB", meters.output_db),
-                    if meters.output_db > -1.2 {
-                        STATUS_AMBER
-                    } else {
-                        STATUS_GREEN
-                    },
-                    false,
-                    "Итоговый уровень голоса на выходе в звонок (ограничен потолком лимитера)",
-                );
-
-                if self.tab == ViewTab::ExactDsp {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                ui.columns(2, |cols| {
                     breeze_meter(
                         &mut cols[0],
-                        "m_gate",
-                        "Шумодав",
-                        gate_norm,
-                        &format!("{:>5.1} dB", meters.gate_att_db),
-                        STATUS_AMBER.gamma_multiply(0.85),
-                        true,
-                        "Текущее ослабление фонового шума в паузах речи",
+                        "m_in",
+                        "Вход",
+                        in_norm,
+                        &format!("{:>5.1} dB", meters.input_db),
+                        BREEZE_BLUE,
+                        false,
+                        "Уровень исходного сигнала с микрофона до обработки",
                     );
                     breeze_meter(
                         &mut cols[1],
-                        "m_gr",
-                        "Сжатие",
-                        gr_norm,
-                        &format!("{:>5.1} dB", meters.comp_gr_db),
-                        BREEZE_BLUE.gamma_multiply(0.85),
-                        true,
-                        "Сколько децибел компрессор сгладил на громких пиках голоса (GR)",
+                        "m_out",
+                        "Выход",
+                        out_norm,
+                        &format!("{:>5.1} dB", meters.output_db),
+                        if meters.output_db > -1.2 {
+                            STATUS_AMBER
+                        } else {
+                            STATUS_GREEN
+                        },
+                        false,
+                        "Итоговый уровень голоса на выходе в звонок (ограничен потолком лимитера)",
                     );
-                }
+
+                    if self.tab == ViewTab::ExactDsp {
+                        breeze_meter(
+                            &mut cols[0],
+                            "m_gate",
+                            "Шумодав",
+                            gate_norm,
+                            &format!("{:>5.1} dB", meters.gate_att_db),
+                            STATUS_AMBER.gamma_multiply(0.85),
+                            true,
+                            "Текущее ослабление фонового шума в паузах речи",
+                        );
+                        breeze_meter(
+                            &mut cols[1],
+                            "m_gr",
+                            "Сжатие",
+                            gr_norm,
+                            &format!("{:>5.1} dB", meters.comp_gr_db),
+                            BREEZE_BLUE.gamma_multiply(0.85),
+                            true,
+                            "Сколько децибел компрессор сгладил на громких пиках голоса (GR)",
+                        );
+                    }
+                });
             });
         });
 
