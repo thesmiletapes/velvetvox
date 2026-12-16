@@ -24,8 +24,8 @@ impl EngineStatus {
     pub fn label_ru(self) -> &'static str {
         match self {
             Self::Active => "Активен",
-            Self::Bypass => "Bypass",
-            Self::Muted => "Mute",
+            Self::Bypass => "До / После",
+            Self::Muted => "Заглушен",
             Self::Disconnected => "Отключен",
         }
     }
