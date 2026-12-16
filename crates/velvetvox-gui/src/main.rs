@@ -14,21 +14,42 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Layout, Pos2, Sense, Vec2};
 use velvetvox_core::config::AppConfig;
-use velvetvox_core::params::{BasicMacros, DspParams};
-use velvetvox_core::state::{EngineStatus, SharedEngineState, SoundCheckMode};
+use velvetvox_core::params::{BasicMacros, DspHistory, DspParams};
+use velvetvox_core::state::{EngineStatus, MetersSnapshot, SharedEngineState, SoundCheckMode};
 
 use crate::audio::{AudioDeviceInventory, AudioEngine, DeviceSelection};
 use crate::tray::{TrayAction, TrayController, build_status_icon};
 use crate::ui::{
-    BG_SURFACE, BREEZE_BLUE, STATUS_AMBER, STATUS_GRAY, STATUS_GREEN, STATUS_RED, TEXT_FAINT,
-    TEXT_MUTED, TEXT_PRIMARY, breeze_button, breeze_meter, breeze_slider, breeze_switch,
-    configure_breeze_style, lerp_color, matte_card,
+    BG_SURFACE, BREEZE_BLUE, STATUS_AMBER, STATUS_GRAY, STATUS_GREEN, STATUS_RED, SliderOutcome,
+    SliderSpec, TEXT_FAINT, TEXT_MUTED, TEXT_PRIMARY, attach_tooltip, breeze_button, breeze_meter,
+    breeze_refresh_button, breeze_segmented, breeze_slider, breeze_switch, configure_breeze_style,
+    draw_arrow_right, lerp_color, matte_card, stage_card, truncate_to_width,
 };
+
+const WINDOW_WIDTH: f32 = 688.0;
+const INITIAL_HEIGHT: f32 = 432.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewTab {
     Basic,
     ExactDsp,
+}
+
+#[derive(Default)]
+struct DragBatch {
+    changed: bool,
+    drag_started: bool,
+    dragging: bool,
+    drag_stopped: bool,
+}
+
+impl DragBatch {
+    fn absorb(&mut self, o: SliderOutcome) {
+        self.changed |= o.changed;
+        self.drag_started |= o.drag_started;
+        self.dragging |= o.dragging;
+        self.drag_stopped |= o.drag_stopped;
+    }
 }
 
 struct VelvetVoxApp {
@@ -49,7 +70,10 @@ struct VelvetVoxApp {
 
     tab: ViewTab,
     macros: BasicMacros,
+    history: DspHistory,
+    drag_snapshot: Option<DspParams>,
     dot_color: Color32,
+    last_window_h: f32,
 }
 
 impl VelvetVoxApp {
@@ -89,13 +113,77 @@ impl VelvetVoxApp {
             initial_hide_done: false,
             tab: ViewTab::Basic,
             macros,
+            history: DspHistory::new(64),
+            drag_snapshot: None,
             dot_color: STATUS_GRAY,
+            last_window_h: INITIAL_HEIGHT,
         }
     }
 
     fn mark_dsp_dirty(&mut self) {
         self.state.dsp.store(&self.config.dsp);
         self.config_dirty = true;
+    }
+
+    fn finalize_dsp_batch(&mut self, before_frame: DspParams, batch: DragBatch) {
+        if batch.drag_started && self.drag_snapshot.is_none() {
+            self.drag_snapshot = Some(before_frame.clone());
+        }
+        if batch.changed {
+            self.mark_dsp_dirty();
+        }
+        if batch.drag_stopped {
+            if let Some(snap) = self.drag_snapshot.take() {
+                self.history.record(snap, &self.config.dsp);
+            }
+        } else if batch.changed && !batch.dragging && self.drag_snapshot.is_none() {
+            self.history.record(before_frame, &self.config.dsp);
+        }
+    }
+
+    fn handle_undo_redo(&mut self, ctx: &egui::Context) {
+        let mut do_undo = false;
+        let mut do_redo = false;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    let is_z = *key == egui::Key::Z || *physical_key == Some(egui::Key::Z);
+                    let is_y = *key == egui::Key::Y || *physical_key == Some(egui::Key::Y);
+                    if modifiers.command && is_z {
+                        if modifiers.shift {
+                            do_redo = true;
+                        } else {
+                            do_undo = true;
+                        }
+                    } else if modifiers.command && is_y && !modifiers.shift {
+                        do_redo = true;
+                    }
+                }
+            }
+        });
+
+        if do_undo {
+            self.drag_snapshot = None;
+            if let Some(prev) = self.history.undo(&self.config.dsp) {
+                self.config.dsp = prev;
+                self.macros = BasicMacros::from_params(&self.config.dsp);
+                self.mark_dsp_dirty();
+            }
+        } else if do_redo {
+            self.drag_snapshot = None;
+            if let Some(next) = self.history.redo(&self.config.dsp) {
+                self.config.dsp = next;
+                self.macros = BasicMacros::from_params(&self.config.dsp);
+                self.mark_dsp_dirty();
+            }
+        }
     }
 
     fn push_device_selection(&mut self) {
@@ -151,7 +239,7 @@ impl VelvetVoxApp {
         }
     }
 
-    fn render_header(&mut self, ui: &mut egui::Ui, meters: &velvetvox_core::state::MetersSnapshot) {
+    fn render_header(&mut self, ui: &mut egui::Ui, meters: &MetersSnapshot) {
         let status = self.state.status();
         let dot_target = match status {
             EngineStatus::Active => STATUS_GREEN,
@@ -164,12 +252,30 @@ impl VelvetVoxApp {
         let dot_color = self.dot_color;
 
         ui.horizontal(|ui| {
-            // Quiet status dot + title (no geek pills)
-            let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 22.0), Sense::hover());
+            let (dot_rect, dot_resp) = ui.allocate_exact_size(Vec2::new(14.0, 26.0), Sense::hover());
+            let sc_rec = self.state.soundcheck() == SoundCheckMode::LoopRecord;
+            if sc_rec {
+                let pulse =
+                    (ui.ctx().input(|i| i.time) as f32 * 5.0).sin() * 0.5 + 0.5;
+                ui.painter().circle_filled(
+                    Pos2::new(dot_rect.center().x, dot_rect.center().y),
+                    6.0 + 2.5 * pulse,
+                    Color32::from_rgba_unmultiplied(
+                        STATUS_RED.r(),
+                        STATUS_RED.g(),
+                        STATUS_RED.b(),
+                        (90.0 * (1.0 - pulse)) as u8,
+                    ),
+                );
+            }
             ui.painter().circle_filled(
                 Pos2::new(dot_rect.center().x, dot_rect.center().y),
-                4.2,
-                dot_color,
+                4.3,
+                if sc_rec { STATUS_RED } else { dot_color },
+            );
+            attach_tooltip(
+                dot_resp,
+                "Индикатор состояния: зеленый - обработка активна, оранжевый - режим сравнения, красный - микрофон заглушен",
             );
 
             ui.label(
@@ -188,31 +294,41 @@ impl VelvetVoxApp {
             } else {
                 "48 kHz".to_owned()
             };
-            ui.label(
+            let lat_r = ui.label(
                 egui::RichText::new(lat_txt)
                     .font(FontId::monospace(11.0))
                     .color(TEXT_FAINT),
             );
+            attach_tooltip(lat_r, "Рабочая частота обработки и задержка тракта");
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Segmented view switcher with smooth animated underline
                 let is_dsp = self.tab == ViewTab::ExactDsp;
-                let exact_r =
-                    breeze_button(ui, "tab_dsp", "Точный DSP", is_dsp, BREEZE_BLUE, Some(88.0));
+                let (basic_r, exact_r) =
+                    breeze_segmented(ui, "view_tabs", "Базовый", "Точный DSP", is_dsp);
                 if exact_r.clicked() {
                     self.tab = ViewTab::ExactDsp;
                 }
-                let basic_r =
-                    breeze_button(ui, "tab_basic", "Базовый", !is_dsp, BREEZE_BLUE, Some(74.0));
                 if basic_r.clicked() {
                     self.macros = BasicMacros::from_params(&self.config.dsp);
                     self.tab = ViewTab::Basic;
                 }
+                attach_tooltip(basic_r, "4 понятных регулятора для быстрой настройки");
+                attach_tooltip(exact_r, "Тонкая настройка каждого звена обработки голоса");
 
                 ui.add_space(4.0);
 
                 let muted = self.state.muted.load(Ordering::Relaxed);
-                if breeze_button(ui, "btn_mute", "Mute", muted, STATUS_RED, Some(58.0)).clicked() {
+                if breeze_button(
+                    ui,
+                    "btn_mute",
+                    "Заглушить",
+                    muted,
+                    STATUS_RED,
+                    Some(80.0),
+                    "Отключить передачу звука с микрофона в звонки (настройки не сбрасываются)",
+                )
+                .clicked()
+                {
                     self.state.muted.store(!muted, Ordering::Relaxed);
                 }
 
@@ -220,10 +336,11 @@ impl VelvetVoxApp {
                 if breeze_button(
                     ui,
                     "btn_bypass",
-                    "A/B Bypass",
+                    "Сравнить",
                     bypass,
                     STATUS_AMBER,
-                    Some(86.0),
+                    Some(76.0),
+                    "Временно отключить обработку (До / После), чтобы услышать чистый микрофон",
                 )
                 .clicked()
                 {
@@ -233,28 +350,28 @@ impl VelvetVoxApp {
         });
     }
 
-    fn render_routing_and_meters(
-        &mut self,
-        ui: &mut egui::Ui,
-        meters: &velvetvox_core::state::MetersSnapshot,
-    ) {
+    fn render_routing_and_meters(&mut self, ui: &mut egui::Ui, meters: &MetersSnapshot) {
         let mut selection_changed = false;
         let mut refresh_clicked = false;
         matte_card(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(egui::RichText::new("Вход").size(12.0).color(TEXT_MUTED));
+
                 let in_label = if self.inventory.active_input_name.is_empty() {
-                    "Поиск Focusrite..."
+                    "Поиск микрофона..."
                 } else {
                     self.inventory.active_input_name.as_str()
                 };
-                egui::ComboBox::from_id_salt("combo_in")
-                    .selected_text(egui::RichText::new(in_label).size(12.0))
-                    .width(185.0)
+                let in_short = truncate_to_width(ui, in_label, 166.0, 12.0);
+                let in_combo = egui::ComboBox::from_id_salt("combo_in")
+                    .selected_text(egui::RichText::new(in_short).size(12.0))
+                    .width(210.0)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         let sel_auto = self.config.input_device.is_none();
                         if ui
-                            .selectable_label(sel_auto, "Авто (Focusrite USB)")
+                            .selectable_label(sel_auto, "Авто (основной микрофон)")
                             .clicked()
                         {
                             self.config.input_device = None;
@@ -268,15 +385,20 @@ impl VelvetVoxApp {
                             }
                         }
                     });
+                attach_tooltip(
+                    in_combo.response,
+                    &format!("Физический микрофон на входе: {in_label}"),
+                );
 
                 let ch1 = self.config.input_channel == 0;
                 if breeze_button(
                     ui,
                     "btn_ch",
-                    if ch1 { "Ch 1" } else { "Ch 2" },
+                    if ch1 { "Кан. 1" } else { "Кан. 2" },
                     false,
                     BREEZE_BLUE,
-                    Some(44.0),
+                    Some(56.0),
+                    "Выбор канала аудиокарты: 1 - микрофонный XLR-вход, 2 - линейный/инструментальный. Для обычного USB-микрофона оставьте 1",
                 )
                 .clicked()
                 {
@@ -284,20 +406,22 @@ impl VelvetVoxApp {
                     selection_changed = true;
                 }
 
-                ui.label(egui::RichText::new("→").size(12.0).color(TEXT_FAINT));
+                draw_arrow_right(ui, TEXT_FAINT);
 
                 let out_label = if self.inventory.active_output_name.is_empty() {
-                    "CABLE Input"
+                    "Виртуальный выход"
                 } else {
                     self.inventory.active_output_name.as_str()
                 };
-                egui::ComboBox::from_id_salt("combo_out")
-                    .selected_text(egui::RichText::new(out_label).size(12.0))
-                    .width(160.0)
+                let out_short = truncate_to_width(ui, out_label, 174.0, 12.0);
+                let out_combo = egui::ComboBox::from_id_salt("combo_out")
+                    .selected_text(egui::RichText::new(out_short).size(12.0))
+                    .width(218.0)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         let sel_auto = self.config.output_device.is_none();
                         if ui
-                            .selectable_label(sel_auto, "Авто (CABLE Input)")
+                            .selectable_label(sel_auto, "Авто (виртуальный выход)")
                             .clicked()
                         {
                             self.config.output_device = None;
@@ -311,26 +435,19 @@ impl VelvetVoxApp {
                             }
                         }
                     });
-
-                if breeze_button(ui, "btn_ref", "↻", false, BREEZE_BLUE, Some(26.0))
-                    .on_hover_text("Обновить список устройств")
-                    .clicked()
-                {
-                    refresh_clicked = true;
-                }
+                attach_tooltip(
+                    out_combo.response,
+                    &format!("Виртуальный микрофон для звонков: {out_label}"),
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mut auto = self.config.autostart;
-                    if breeze_switch(ui, "sw_auto", &mut auto, "Автозапуск").clicked()
-                        && autostart::set_autostart(auto).is_ok()
-                    {
-                        self.config.autostart = auto;
-                        self.config_dirty = true;
+                    if breeze_refresh_button(ui, "btn_ref", "Обновить список устройств").clicked() {
+                        refresh_clicked = true;
                     }
                 });
             });
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
             let in_norm = ((meters.input_db + 60.0) / 60.0).clamp(0.0, 1.0);
             let out_norm = ((meters.output_db + 60.0) / 60.0).clamp(0.0, 1.0);
@@ -341,25 +458,17 @@ impl VelvetVoxApp {
                 breeze_meter(
                     &mut cols[0],
                     "m_in",
-                    "In",
+                    "Вход",
                     in_norm,
                     &format!("{:>5.1} dB", meters.input_db),
                     BREEZE_BLUE,
                     false,
-                );
-                breeze_meter(
-                    &mut cols[0],
-                    "m_gate",
-                    "Gate",
-                    gate_norm,
-                    &format!("{:>5.1} dB", meters.gate_att_db),
-                    STATUS_AMBER.gamma_multiply(0.85),
-                    true,
+                    "Уровень исходного сигнала с микрофона до обработки",
                 );
                 breeze_meter(
                     &mut cols[1],
                     "m_out",
-                    "Out",
+                    "Выход",
                     out_norm,
                     &format!("{:>5.1} dB", meters.output_db),
                     if meters.output_db > -1.2 {
@@ -368,18 +477,34 @@ impl VelvetVoxApp {
                         STATUS_GREEN
                     },
                     false,
+                    "Итоговый уровень голоса на выходе в звонок (ограничен потолком лимитера)",
                 );
-                breeze_meter(
-                    &mut cols[1],
-                    "m_gr",
-                    "GR",
-                    gr_norm,
-                    &format!("{:>5.1} dB", meters.comp_gr_db),
-                    BREEZE_BLUE.gamma_multiply(0.85),
-                    true,
-                );
+
+                if self.tab == ViewTab::ExactDsp {
+                    breeze_meter(
+                        &mut cols[0],
+                        "m_gate",
+                        "Шумодав",
+                        gate_norm,
+                        &format!("{:>5.1} dB", meters.gate_att_db),
+                        STATUS_AMBER.gamma_multiply(0.85),
+                        true,
+                        "Текущее ослабление фонового шума в паузах речи",
+                    );
+                    breeze_meter(
+                        &mut cols[1],
+                        "m_gr",
+                        "Сжатие",
+                        gr_norm,
+                        &format!("{:>5.1} dB", meters.comp_gr_db),
+                        BREEZE_BLUE.gamma_multiply(0.85),
+                        true,
+                        "Сколько децибел компрессор сгладил на громких пиках голоса (GR)",
+                    );
+                }
             });
         });
+
         if selection_changed {
             self.push_device_selection();
         } else if refresh_clicked {
@@ -395,352 +520,627 @@ impl VelvetVoxApp {
     }
 
     fn render_basic_tab(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
+        let before_frame = self.config.dsp.clone();
+        let def_params = DspParams::default();
+        let def_macros = BasicMacros::from_params(&def_params);
+        let mut batch = DragBatch::default();
+
         let mut w = self.macros.warmth * 100.0;
         let mut c = self.macros.clarity * 100.0;
         let mut n = self.macros.noise_suppression * 100.0;
         let mut d = self.macros.density * 100.0;
 
-        if breeze_slider(ui, "b_warm", "Тепло и бархат", &mut w, 0.0..=100.0, "%", 0) {
+        let lw = 128.0;
+        let vw = 58.0;
+
+        let r_w = breeze_slider(
+            ui,
+            SliderSpec {
+                id_salt: "b_warm",
+                label: "Тепло",
+                range: 0.0..=100.0,
+                default_value: def_macros.warmth * 100.0,
+                unit: "%",
+                decimals: 0,
+                label_width: lw,
+                value_width: vw,
+                enabled: true,
+                tooltip: "Аналоговая насыщенность и низкочастотное тело голоса. Двойной клик - сброс, Shift - точная подстройка",
+            },
+            &mut w,
+        );
+        batch.absorb(r_w);
+        if r_w.changed {
             self.macros.warmth = w / 100.0;
             self.macros.apply_to(&mut self.config.dsp);
-            changed = true;
         }
-        ui.label(
-            egui::RichText::new("  Аналоговая сатурация и низкочастотное тело голоса")
-                .size(11.0)
-                .color(TEXT_FAINT),
-        );
-        ui.add_space(2.0);
 
-        if breeze_slider(ui, "b_clar", "Четкость речи", &mut c, 0.0..=100.0, "%", 0) {
+        ui.add_space(4.0);
+
+        let r_c = breeze_slider(
+            ui,
+            SliderSpec {
+                id_salt: "b_clar",
+                label: "Четкость речи",
+                range: 0.0..=100.0,
+                default_value: def_macros.clarity * 100.0,
+                unit: "%",
+                decimals: 0,
+                label_width: lw,
+                value_width: vw,
+                enabled: true,
+                tooltip: "Убирает коробочность, добавляет разборчивости и смягчает резкие свистящие \"с/ш\"",
+            },
+            &mut c,
+        );
+        batch.absorb(r_c);
+        if r_c.changed {
             self.macros.clarity = c / 100.0;
             self.macros.apply_to(&mut self.config.dsp);
-            changed = true;
         }
-        ui.label(
-            egui::RichText::new("  Вырез коробочности 250 Гц, присутствие 4.5 кГц и De-Esser")
-                .size(11.0)
-                .color(TEXT_FAINT),
-        );
-        ui.add_space(2.0);
 
-        if breeze_slider(ui, "b_noise", "Шумоподавление", &mut n, 0.0..=100.0, "%", 0)
-        {
+        ui.add_space(4.0);
+
+        let r_n = breeze_slider(
+            ui,
+            SliderSpec {
+                id_salt: "b_noise",
+                label: "Шумоподавление",
+                range: 0.0..=100.0,
+                default_value: def_macros.noise_suppression * 100.0,
+                unit: "%",
+                decimals: 0,
+                label_width: lw,
+                value_width: vw,
+                enabled: true,
+                tooltip: "Срезает низкий гул стола и плавно приглушает шум комнаты и клавиатуры в паузах",
+            },
+            &mut n,
+        );
+        batch.absorb(r_n);
+        if r_n.changed {
             self.macros.noise_suppression = n / 100.0;
             self.macros.apply_to(&mut self.config.dsp);
-            changed = true;
         }
-        ui.label(
-            egui::RichText::new("  Мягкий Downward Expander и срез гула стола HPF")
-                .size(11.0)
-                .color(TEXT_FAINT),
-        );
-        ui.add_space(2.0);
 
-        if breeze_slider(ui, "b_dens", "Плотность", &mut d, 0.0..=100.0, "%", 0) {
+        ui.add_space(4.0);
+
+        let r_d = breeze_slider(
+            ui,
+            SliderSpec {
+                id_salt: "b_dens",
+                label: "Плотность",
+                range: 0.0..=100.0,
+                default_value: def_macros.density * 100.0,
+                unit: "%",
+                decimals: 0,
+                label_width: lw,
+                value_width: vw,
+                enabled: true,
+                tooltip: "Мягко выравнивает громкость речи: тихие слова слышно лучше, громкие не бьют по ушам",
+            },
+            &mut d,
+        );
+        batch.absorb(r_d);
+        if r_d.changed {
             self.macros.density = d / 100.0;
             self.macros.apply_to(&mut self.config.dsp);
-            changed = true;
         }
-        ui.label(
-            egui::RichText::new("  Голосовой компрессор с мягким коленом и авто-громкостью")
-                .size(11.0)
-                .color(TEXT_FAINT),
-        );
 
         ui.add_space(6.0);
         ui.separator();
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
+        let r_in = breeze_slider(
+            ui,
+            SliderSpec {
+                id_salt: "b_in_gain",
+                label: "Входной трим",
+                range: -12.0..=18.0,
+                default_value: def_params.input_gain_db,
+                unit: " dB",
+                decimals: 1,
+                label_width: lw,
+                value_width: vw,
+                enabled: true,
+                tooltip: "Усиление или ослабление микрофона до всей цепочки обработки",
+            },
+            &mut self.config.dsp.input_gain_db,
+        );
+        batch.absorb(r_in);
+
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.allocate_ui(Vec2::new(360.0, 22.0), |ui| {
-                if breeze_slider(
-                    ui,
-                    "b_in_gain",
-                    "Входной трим",
-                    &mut self.config.dsp.input_gain_db,
-                    -12.0..=18.0,
-                    " dB",
-                    1,
-                ) {
-                    changed = true;
-                }
-            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if breeze_button(
                     ui,
                     "btn_reset",
-                    "Сброс Maono AU-A03",
+                    "Сбросить настройки",
                     false,
                     BREEZE_BLUE,
                     None,
+                    "Вернуть все параметры обработки голоса к заводским значениям",
                 )
                 .clicked()
                 {
                     self.config.dsp = DspParams::default();
                     self.macros = BasicMacros::from_params(&self.config.dsp);
-                    changed = true;
+                    batch.changed = true;
                 }
             });
         });
 
-        if changed {
-            self.mark_dsp_dirty();
-        }
+        self.finalize_dsp_batch(before_frame, batch);
     }
 
     fn render_exact_tab(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        let mut reset_clicked = false;
-        let p = &mut self.config.dsp;
+        let before_frame = self.config.dsp.clone();
+        let def = DspParams::default();
+        let mut batch = DragBatch::default();
+
+        let lw = 116.0;
+        let vw = 58.0;
 
         ui.columns(2, |cols| {
-            // Left column: 1. Input, 2. HPF, 3. Gate, 4. EQ
+            // Left column: Cleanup & EQ
             let left = &mut cols[0];
-            changed |= breeze_slider(
-                left,
-                "e_ing",
-                "1. Input Trim",
-                &mut p.input_gain_db,
-                -12.0..=18.0,
-                " dB",
-                1,
-            );
-
-            left.horizontal(|ui| {
-                changed |= breeze_switch(ui, "e_hpf_en", &mut p.hpf_enabled, "").clicked();
-                changed |= breeze_slider(
-                    ui,
-                    "e_hpf",
-                    "2. HPF (24dB)",
-                    &mut p.hpf_hz,
-                    40.0..=180.0,
-                    " Hz",
-                    0,
-                );
-            });
-
-            left.horizontal(|ui| {
-                changed |= breeze_switch(ui, "e_gt_en", &mut p.gate_enabled, "").clicked();
-                changed |= breeze_slider(
-                    ui,
-                    "e_gt",
-                    "3. Gate Thresh",
-                    &mut p.gate_threshold_db,
-                    -70.0..=-20.0,
-                    " dB",
-                    0,
-                );
-            });
-
-            left.horizontal(|ui| {
-                changed |= breeze_switch(ui, "e_eq_en", &mut p.eq_enabled, "").clicked();
+            stage_card(left, |ui| {
+                let p = &mut self.config.dsp;
                 ui.label(
-                    egui::RichText::new("4. EQ (Maono AU-A03)")
+                    egui::RichText::new("Очистка сигнала")
                         .size(12.0)
-                        .color(TEXT_MUTED),
+                        .strong()
+                        .color(TEXT_PRIMARY),
                 );
-            });
-            changed |= breeze_slider(
-                left,
-                "e_eq1",
-                "   Тело 115 Гц",
-                &mut p.eq_body_db,
-                -6.0..=6.0,
-                " dB",
-                1,
-            );
-            changed |= breeze_slider(
-                left,
-                "e_eq2",
-                "   Гул 250 Гц",
-                &mut p.eq_mud_db,
-                -8.0..=4.0,
-                " dB",
-                1,
-            );
-            changed |= breeze_slider(
-                left,
-                "e_eq3",
-                "   Резкость 2.2к",
-                &mut p.eq_harsh_db,
-                -8.0..=4.0,
-                " dB",
-                1,
-            );
-            changed |= breeze_slider(
-                left,
-                "e_eq4",
-                "   Присутст. 4.5к",
-                &mut p.eq_presence_db,
-                -6.0..=6.0,
-                " dB",
-                1,
-            );
+                ui.add_space(2.0);
 
-            // Right column: 5. De-Esser, 6. Comp, 7. Color, 8. Limiter
+                batch.absorb(breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_ing",
+                        label: "Входной трим",
+                        range: -12.0..=18.0,
+                        default_value: def.input_gain_db,
+                        unit: " dB",
+                        decimals: 1,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: true,
+                        tooltip: "Цифровое усиление сигнала перед фильтрацией и динамикой",
+                    },
+                    &mut p.input_gain_db,
+                ));
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Срез гула (HPF)").size(11.5).color(TEXT_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if breeze_switch(
+                            ui,
+                            "e_hpf_en",
+                            &mut p.hpf_enabled,
+                            "",
+                            "Включить обрезной фильтр низких частот 24 dB/окт",
+                        )
+                        .clicked()
+                        {
+                            batch.changed = true;
+                        }
+                    });
+                });
+                batch.absorb(breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_hpf",
+                        label: "Частота",
+                        range: 40.0..=180.0,
+                        default_value: def.hpf_hz,
+                        unit: " Hz",
+                        decimals: 0,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.hpf_enabled,
+                        tooltip: "Отсекает гул стола, вибрации стойки и задувания ниже заданной частоты",
+                    },
+                    &mut p.hpf_hz,
+                ));
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Шумодав (Gate)").size(11.5).color(TEXT_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if breeze_switch(
+                            ui,
+                            "e_gt_en",
+                            &mut p.gate_enabled,
+                            "",
+                            "Включить мягкий экспандер для подавления шума в паузах",
+                        )
+                        .clicked()
+                        {
+                            batch.changed = true;
+                        }
+                    });
+                });
+                batch.absorb(breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_gt",
+                        label: "Порог",
+                        range: -70.0..=-20.0,
+                        default_value: def.gate_threshold_db,
+                        unit: " dB",
+                        decimals: 0,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.gate_enabled,
+                        tooltip: "Сигнал тише этого порога плавно приглушается (выше - жестче отсечение шума)",
+                    },
+                    &mut p.gate_threshold_db,
+                ));
+            });
+
+            left.add_space(6.0);
+
+            stage_card(left, |ui| {
+                let p = &mut self.config.dsp;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Эквалайзер")
+                            .size(12.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if breeze_switch(
+                            ui,
+                            "e_eq_en",
+                            &mut p.eq_enabled,
+                            "",
+                            "Включить 4-полосный параметрический эквалайзер",
+                        )
+                        .clicked()
+                        {
+                            batch.changed = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+
+                batch.absorb(breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_eq1",
+                        label: "Тело 115 Гц",
+                        range: -6.0..=6.0,
+                        default_value: def.eq_body_db,
+                        unit: " dB",
+                        decimals: 1,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.eq_enabled,
+                        tooltip: "Добавляет голосу грудную глубину и плотность",
+                    },
+                    &mut p.eq_body_db,
+                ));
+                batch.absorb(breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_eq2",
+                        label: "Гул 250 Гц",
+                        range: -8.0..=4.0,
+                        default_value: def.eq_mud_db,
+                        unit: " dB",
+                        decimals: 1,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.eq_enabled,
+                        tooltip: "Убирает бубнеж и \"коробочный\" призвук комнаты (обычно в минус)",
+                    },
+                    &mut p.eq_mud_db,
+                ));
+                batch.absorb(breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_eq3",
+                        label: "Резкость 2.2 кГц",
+                        range: -8.0..=4.0,
+                        default_value: def.eq_harsh_db,
+                        unit: " dB",
+                        decimals: 1,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.eq_enabled,
+                        tooltip: "Смягчает крикливую верхнюю середину",
+                    },
+                    &mut p.eq_harsh_db,
+                ));
+                batch.absorb(breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_eq4",
+                        label: "Четкость 4.5 кГц",
+                        range: -6.0..=6.0,
+                        default_value: def.eq_presence_db,
+                        unit: " dB",
+                        decimals: 1,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.eq_enabled,
+                        tooltip: "Подчеркивает артикуляцию и разборчивость речи",
+                    },
+                    &mut p.eq_presence_db,
+                ));
+            });
+
+            // Right column: Dynamics & Color/Protection
             let right = &mut cols[1];
-            right.horizontal(|ui| {
-                changed |= breeze_switch(ui, "e_de_en", &mut p.deesser_enabled, "").clicked();
-                changed |= breeze_slider(
+            stage_card(right, |ui| {
+                let p = &mut self.config.dsp;
+                ui.label(
+                    egui::RichText::new("Динамика")
+                        .size(12.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(2.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Де-эссер (С / Ш)").size(11.5).color(TEXT_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if breeze_switch(
+                            ui,
+                            "e_de_en",
+                            &mut p.deesser_enabled,
+                            "",
+                            "Включить подавление резких свистящих звуков",
+                        )
+                        .clicked()
+                        {
+                            batch.changed = true;
+                        }
+                    });
+                });
+                batch.absorb(breeze_slider(
                     ui,
-                    "e_de_th",
-                    "5. De-Esser",
+                    SliderSpec {
+                        id_salt: "e_de_th",
+                        label: "Порог",
+                        range: -45.0..=-6.0,
+                        default_value: def.deesser_threshold_db,
+                        unit: " dB",
+                        decimals: 0,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.deesser_enabled,
+                        tooltip: "Уровень срабатывания на шипящих и свистящих согласных (5.5-8.5 кГц)",
+                    },
                     &mut p.deesser_threshold_db,
-                    -45.0..=-6.0,
-                    " dB",
-                    0,
-                );
-            });
-            let mut de_amt = p.deesser_amount * 100.0;
-            if breeze_slider(
-                right,
-                "e_de_am",
-                "   Сглаживание",
-                &mut de_amt,
-                0.0..=100.0,
-                "%",
-                0,
-            ) {
-                p.deesser_amount = de_amt / 100.0;
-                changed = true;
-            }
-
-            right.horizontal(|ui| {
-                changed |= breeze_switch(ui, "e_cp_en", &mut p.comp_enabled, "").clicked();
-                changed |= breeze_slider(
+                ));
+                let mut de_amt = p.deesser_amount * 100.0;
+                let r_de_am = breeze_slider(
                     ui,
-                    "e_cp_th",
-                    "6. Comp Thresh",
-                    &mut p.comp_threshold_db,
-                    -36.0..=-4.0,
-                    " dB",
-                    0,
+                    SliderSpec {
+                        id_salt: "e_de_am",
+                        label: "Смягчение",
+                        range: 0.0..=100.0,
+                        default_value: def.deesser_amount * 100.0,
+                        unit: "%",
+                        decimals: 0,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.deesser_enabled,
+                        tooltip: "Глубина ослабления резких \"с\" и \"ц\"",
+                    },
+                    &mut de_amt,
                 );
-            });
-            changed |= breeze_slider(
-                right,
-                "e_cp_rt",
-                "   Ratio",
-                &mut p.comp_ratio,
-                1.2..=8.0,
-                ":1",
-                1,
-            );
-
-            right.horizontal(|ui| {
-                changed |= breeze_switch(ui, "e_wm_en", &mut p.warmth_enabled, "").clicked();
-                let mut drv = p.warmth_drive * 100.0;
-                if breeze_slider(
-                    ui,
-                    "e_wm_dr",
-                    "7. Color Drive",
-                    &mut drv,
-                    0.0..=100.0,
-                    "%",
-                    0,
-                ) {
-                    p.warmth_drive = drv / 100.0;
-                    changed = true;
+                batch.absorb(r_de_am);
+                if r_de_am.changed {
+                    p.deesser_amount = de_amt / 100.0;
                 }
-            });
-            changed |= breeze_slider(
-                right,
-                "e_wm_tl",
-                "   Tilt Warmth",
-                &mut p.warmth_tilt_db,
-                -3.0..=4.0,
-                " dB",
-                1,
-            );
 
-            right.horizontal(|ui| {
-                changed |= breeze_switch(ui, "e_lm_en", &mut p.limiter_enabled, "").clicked();
-                changed |= breeze_slider(
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Компрессор").size(11.5).color(TEXT_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if breeze_switch(
+                            ui,
+                            "e_cp_en",
+                            &mut p.comp_enabled,
+                            "",
+                            "Включить голосовой компрессор с авто-компенсацией громкости",
+                        )
+                        .clicked()
+                        {
+                            batch.changed = true;
+                        }
+                    });
+                });
+                batch.absorb(breeze_slider(
                     ui,
-                    "e_lm",
-                    "8. Limiter Ceil",
-                    &mut p.limiter_ceiling_db,
-                    -6.0..=-0.3,
-                    " dB",
-                    1,
-                );
+                    SliderSpec {
+                        id_salt: "e_cp_th",
+                        label: "Порог",
+                        range: -36.0..=-4.0,
+                        default_value: def.comp_threshold_db,
+                        unit: " dB",
+                        decimals: 0,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.comp_enabled,
+                        tooltip: "Ниже порог - плотнее выравнивание громкости речи",
+                    },
+                    &mut p.comp_threshold_db,
+                ));
+                batch.absorb(breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_cp_rt",
+                        label: "Степень",
+                        range: 1.2..=8.0,
+                        default_value: def.comp_ratio,
+                        unit: ":1",
+                        decimals: 1,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.comp_enabled,
+                        tooltip: "Насколько сильно сжимаются громкие пики выше порога",
+                    },
+                    &mut p.comp_ratio,
+                ));
             });
 
-            right.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if breeze_button(ui, "btn_reset_dsp", "Сброс", false, BREEZE_BLUE, Some(64.0))
-                    .clicked()
+            right.add_space(6.0);
+
+            stage_card(right, |ui| {
+                let p = &mut self.config.dsp;
+                ui.label(
+                    egui::RichText::new("Окрас и защита")
+                        .size(12.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(2.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Аналоговое тепло").size(11.5).color(TEXT_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if breeze_switch(
+                            ui,
+                            "e_wm_en",
+                            &mut p.warmth_enabled,
+                            "",
+                            "Включить мягкое аналоговое насыщение и тональный баланс",
+                        )
+                        .clicked()
+                        {
+                            batch.changed = true;
+                        }
+                    });
+                });
+                let mut drv = p.warmth_drive * 100.0;
+                let r_drv = breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_wm_dr",
+                        label: "Насыщение",
+                        range: 0.0..=100.0,
+                        default_value: def.warmth_drive * 100.0,
+                        unit: "%",
+                        decimals: 0,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.warmth_enabled,
+                        tooltip: "Мягкая сатурация для плотного \"бархатного\" тембра",
+                    },
+                    &mut drv,
+                );
+                batch.absorb(r_drv);
+                if r_drv.changed {
+                    p.warmth_drive = drv / 100.0;
+                }
+                batch.absorb(breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_wm_tl",
+                        label: "Тон",
+                        range: -3.0..=4.0,
+                        default_value: def.warmth_tilt_db,
+                        unit: " dB",
+                        decimals: 1,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.warmth_enabled,
+                        tooltip: "Наклон тембра в сторону мягких низких или светлых высоких частот",
+                    },
+                    &mut p.warmth_tilt_db,
+                ));
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Лимитер").size(11.5).color(TEXT_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if breeze_switch(
+                            ui,
+                            "e_lm_en",
+                            &mut p.limiter_enabled,
+                            "",
+                            "Включить защиту от перегрузки (клиппинга) на выходе",
+                        )
+                        .clicked()
+                        {
+                            batch.changed = true;
+                        }
+                    });
+                });
+                batch.absorb(breeze_slider(
+                    ui,
+                    SliderSpec {
+                        id_salt: "e_lm",
+                        label: "Потолок",
+                        range: -6.0..=-0.3,
+                        default_value: def.limiter_ceiling_db,
+                        unit: " dB",
+                        decimals: 1,
+                        label_width: lw,
+                        value_width: vw,
+                        enabled: p.limiter_enabled,
+                        tooltip: "Максимальный уровень сигнала, выше которого лимитер не пропустит даже громкий смех",
+                    },
+                    &mut p.limiter_ceiling_db,
+                ));
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if breeze_button(
+                    ui,
+                    "btn_reset_dsp",
+                    "Сбросить настройки",
+                    false,
+                    BREEZE_BLUE,
+                    None,
+                    "Вернуть все параметры обработки голоса к заводским значениям",
+                )
+                .clicked()
                 {
-                    reset_clicked = true;
+                    self.config.dsp = DspParams::default();
+                    batch.changed = true;
                 }
             });
         });
 
-        if reset_clicked {
-            self.config.dsp = DspParams::default();
+        if batch.changed {
             self.macros = BasicMacros::from_params(&self.config.dsp);
-            changed = true;
         }
-        if changed {
-            self.macros = BasicMacros::from_params(&self.config.dsp);
-            self.mark_dsp_dirty();
-        }
+        self.finalize_dsp_batch(before_frame, batch);
     }
 
-    fn render_soundcheck_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        meters: &velvetvox_core::state::MetersSnapshot,
-    ) {
+    fn render_soundcheck_card(&mut self, ui: &mut egui::Ui, meters: &MetersSnapshot) {
         let sc = self.state.soundcheck();
         let mut selection_changed = false;
 
         matte_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Sound Check")
+                    egui::RichText::new("Проверка звука")
                         .size(12.5)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                ui.label(egui::RichText::new("Монитор:").size(12.0).color(TEXT_MUTED));
-
-                let mon_label = if self.inventory.active_monitor_name.is_empty() {
-                    "Авто (Focusrite / Наушники)"
-                } else {
-                    self.inventory.active_monitor_name.as_str()
-                };
-                egui::ComboBox::from_id_salt("combo_mon")
-                    .selected_text(egui::RichText::new(mon_label).size(12.0))
-                    .width(190.0)
-                    .show_ui(ui, |ui| {
-                        let sel_auto = self.config.monitor_device.is_none();
-                        if ui
-                            .selectable_label(sel_auto, "Авто (Focusrite / Наушники)")
-                            .clicked()
-                        {
-                            self.config.monitor_device = None;
-                            selection_changed = true;
-                        }
-                        for dev in &self.inventory.outputs {
-                            let active = self.config.monitor_device.as_deref() == Some(&dev.name);
-                            if ui.selectable_label(active, &dev.name).clicked() {
-                                self.config.monitor_device = Some(dev.name.clone());
-                                selection_changed = true;
-                            }
-                        }
-                    });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let sidetone_on = sc == SoundCheckMode::Sidetone;
                     if breeze_button(
                         ui,
                         "sc_side",
-                        "Sidetone",
+                        "Себя (Live)",
                         sidetone_on,
                         BREEZE_BLUE,
-                        Some(82.0),
+                        Some(92.0),
+                        "Слышать свой обработанный голос в наушниках в реальном времени (не идет в звонки)",
                     )
                     .clicked()
                     {
@@ -758,14 +1158,11 @@ impl VelvetVoxApp {
                         && breeze_button(
                             ui,
                             "sc_play",
-                            if play_on {
-                                "Стоп Loop"
-                            } else {
-                                "Слушать Loop"
-                            },
+                            if play_on { "Стоп" } else { "Слушать" },
                             play_on,
                             STATUS_GREEN,
-                            Some(104.0),
+                            Some(78.0),
+                            "Крутить записанную фразу по кругу в наушники и подстраивать голос без микрофона",
                         )
                         .clicked()
                     {
@@ -786,7 +1183,8 @@ impl VelvetVoxApp {
                         },
                         rec_on,
                         STATUS_RED,
-                        Some(94.0),
+                        Some(96.0),
+                        "Записать короткую фразу (до 10 с) для цикличной проверки настроек (в звонки не попадает)",
                     )
                     .clicked()
                     {
@@ -803,20 +1201,59 @@ impl VelvetVoxApp {
                 });
             });
 
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(egui::RichText::new("Наушники").size(12.0).color(TEXT_MUTED));
+
+                let mon_label = if self.inventory.active_monitor_name.is_empty() {
+                    "Авто (наушники / монитор)"
+                } else {
+                    self.inventory.active_monitor_name.as_str()
+                };
+                let mon_short = truncate_to_width(ui, mon_label, 238.0, 12.0);
+                let mon_combo = egui::ComboBox::from_id_salt("combo_mon")
+                    .selected_text(egui::RichText::new(mon_short).size(12.0))
+                    .width(282.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        let sel_auto = self.config.monitor_device.is_none();
+                        if ui
+                            .selectable_label(sel_auto, "Авто (наушники / монитор)")
+                            .clicked()
+                        {
+                            self.config.monitor_device = None;
+                            selection_changed = true;
+                        }
+                        for dev in &self.inventory.outputs {
+                            let active = self.config.monitor_device.as_deref() == Some(&dev.name);
+                            if ui.selectable_label(active, &dev.name).clicked() {
+                                self.config.monitor_device = Some(dev.name.clone());
+                                selection_changed = true;
+                            }
+                        }
+                    });
+                attach_tooltip(
+                    mon_combo.response,
+                    &format!("Устройство для прослушивания проверки звука: {mon_label}"),
+                );
+            });
+
             if matches!(sc, SoundCheckMode::LoopRecord | SoundCheckMode::LoopPlay)
                 || meters.loop_has_audio
             {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let label = match sc {
-                        SoundCheckMode::LoopRecord => "Запись петли...",
+                        SoundCheckMode::LoopRecord => "Запись тестовой фразы...",
                         SoundCheckMode::LoopPlay => {
-                            "Воспроизведение петли (крутите DSP и A/B Bypass)"
+                            "Воспроизведение петли (сравнивайте через \"Сравнить\")"
                         }
-                        _ => "Петля готова",
+                        _ => "Тестовая запись готова",
                     };
                     ui.label(egui::RichText::new(label).size(11.0).color(TEXT_MUTED));
-                    let w = (ui.available_width() - 62.0).max(60.0);
+                    let w = (ui.available_width() - 52.0).max(60.0);
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 5.0), Sense::hover());
                     ui.painter()
                         .rect_filled(rect, CornerRadius::same(2), BG_SURFACE);
@@ -843,9 +1280,36 @@ impl VelvetVoxApp {
                 });
             }
         });
+
         if selection_changed {
             self.push_device_selection();
         }
+    }
+
+    fn render_footer(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Закрытие окна сворачивает приложение в трей")
+                    .size(11.0)
+                    .color(TEXT_FAINT),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut auto = self.config.autostart;
+                if breeze_switch(
+                    ui,
+                    "sw_auto",
+                    &mut auto,
+                    "Автозапуск",
+                    "Запускать VelvetVox свернутым в трей при входе в Windows",
+                )
+                .clicked()
+                    && autostart::set_autostart(auto).is_ok()
+                {
+                    self.config.autostart = auto;
+                    self.config_dirty = true;
+                }
+            });
+        });
     }
 }
 
@@ -856,7 +1320,6 @@ impl eframe::App for VelvetVoxApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        // Minimize to tray when user clicks X
         if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -873,30 +1336,43 @@ impl eframe::App for VelvetVoxApp {
         }
 
         if !self.window_visible {
-            // Wake periodically only to service tray events cleanly without burning CPU
             ctx.request_repaint_after(Duration::from_millis(200));
             return;
         }
 
+        self.handle_undo_redo(ctx);
         let meters = self.state.load_meters();
 
-        egui::CentralPanel::default()
+        let panel_resp = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(crate::ui::BG_WINDOW)
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(ctx, |ui| {
-                self.render_header(ui, &meters);
-                ui.add_space(6.0);
-                self.render_routing_and_meters(ui, &meters);
-                ui.add_space(6.0);
-                self.render_dsp_card(ui);
-                ui.add_space(6.0);
-                self.render_soundcheck_card(ui, &meters);
+                let inner = ui.vertical(|ui| {
+                    self.render_header(ui, &meters);
+                    ui.add_space(8.0);
+                    self.render_routing_and_meters(ui, &meters);
+                    ui.add_space(8.0);
+                    self.render_dsp_card(ui);
+                    ui.add_space(8.0);
+                    self.render_soundcheck_card(ui, &meters);
+                    ui.add_space(6.0);
+                    self.render_footer(ui);
+                });
+                inner.response.rect.height()
             });
 
-        // Smooth 60 Hz meters & animations while visible
+        let desired_h = (panel_resp.inner + 24.0).ceil().clamp(280.0, 900.0);
+        if (desired_h - self.last_window_h).abs() > 1.0 {
+            self.last_window_h = desired_h;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                WINDOW_WIDTH,
+                desired_h,
+            )));
+        }
+
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 
@@ -912,7 +1388,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VelvetVox")
-            .with_inner_size([680.0, 530.0])
+            .with_inner_size([WINDOW_WIDTH, INITIAL_HEIGHT])
             .with_resizable(false)
             .with_icon(egui::IconData {
                 rgba: icon_rgba,

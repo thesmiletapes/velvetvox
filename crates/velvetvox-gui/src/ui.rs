@@ -1,11 +1,12 @@
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Layout,
-    Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Pos2, Rect,
+    Response, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 // KDE Breeze Dark palette
 pub const BG_WINDOW: Color32 = Color32::from_rgb(27, 30, 32); // #1b1e20
 pub const BG_CARD: Color32 = Color32::from_rgb(35, 38, 41); // #232629
+pub const BG_SUBCARD: Color32 = Color32::from_rgb(31, 34, 37); // #1f2225
 pub const BG_SURFACE: Color32 = Color32::from_rgb(42, 46, 50); // #2a2e32
 pub const BG_HOVER: Color32 = Color32::from_rgb(50, 55, 60); // #32373c
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(49, 54, 59); // #31363b
@@ -14,6 +15,7 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(161, 169, 177); // #a1a9b1
 pub const TEXT_FAINT: Color32 = Color32::from_rgb(127, 140, 141); // #7f8c8d
 
 pub const BREEZE_BLUE: Color32 = Color32::from_rgb(61, 174, 233); // #3daee9
+pub const BREEZE_CYAN: Color32 = Color32::from_rgb(122, 207, 247); // #7acff7
 pub const STATUS_GREEN: Color32 = Color32::from_rgb(39, 174, 96); // #27ae60
 pub const STATUS_AMBER: Color32 = Color32::from_rgb(246, 116, 0); // #f67400
 pub const STATUS_RED: Color32 = Color32::from_rgb(218, 68, 83); // #da4453
@@ -36,18 +38,25 @@ pub fn configure_breeze_style(ctx: &egui::Context) {
             prop.insert(0, "SegoeUI".to_owned());
         }
     }
-    // egui bundles Hack-Regular.ttf as the default Monospace font.
     ctx.set_fonts(fonts);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.interaction.tooltip_delay = 0.22;
     style.visuals.dark_mode = true;
-    style.visuals.window_fill = BG_WINDOW;
+    style.visuals.window_fill = BG_CARD;
     style.visuals.panel_fill = BG_WINDOW;
     style.visuals.faint_bg_color = BG_CARD;
     style.visuals.extreme_bg_color = BG_WINDOW;
-    style.visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    style.visuals.window_stroke = Stroke::new(1.0_f32, BREEZE_BLUE.gamma_multiply(0.45));
+    style.visuals.window_corner_radius = CornerRadius::same(6);
+    style.visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: Color32::from_black_alpha(120),
+    };
     style.visuals.widgets.noninteractive.bg_fill = BG_CARD;
     style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
@@ -69,15 +78,6 @@ pub fn configure_breeze_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-pub fn matte_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .show(ui, add_contents);
-}
-
 #[inline]
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -89,7 +89,107 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// Minimalist Breeze button with smooth hover and active accent transitions.
+/// Frame-rate-independent exponential smoothing for organic UI motion.
+pub fn smooth_towards(ctx: &egui::Context, id: Id, target: f32, speed: f32) -> f32 {
+    let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let prev = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(target);
+    let alpha = 1.0 - (-speed * dt).exp();
+    let next = prev + (target - prev) * alpha;
+    let settled = if (target - next).abs() < 0.0015 {
+        target
+    } else {
+        ctx.request_repaint();
+        next
+    };
+    ctx.data_mut(|d| d.insert_temp(id, settled));
+    settled
+}
+
+pub fn smooth_bool(ctx: &egui::Context, id: Id, on: bool, speed: f32) -> f32 {
+    smooth_towards(ctx, id, if on { 1.0 } else { 0.0 }, speed)
+}
+
+pub fn attach_tooltip(resp: Response, tip: &str) -> Response {
+    if tip.is_empty() {
+        return resp;
+    }
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(250.0);
+        ui.label(egui::RichText::new(tip).size(11.5).color(TEXT_PRIMARY));
+    })
+}
+
+pub fn matte_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, add_contents);
+}
+
+pub fn stage_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(BG_SUBCARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, add_contents);
+}
+
+/// Truncates long device names to fit cleanly inside fixed-width combo boxes.
+pub fn truncate_to_width(ui: &Ui, text: &str, max_width: f32, font_size: f32) -> String {
+    let font = FontId::proportional(font_size);
+    if ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), TEXT_PRIMARY)
+        .size()
+        .x
+        <= max_width
+    {
+        return text.to_owned();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while chars.len() > 3 {
+        chars.pop();
+        let candidate: String = chars.iter().collect::<String>() + "...";
+        if ui
+            .painter()
+            .layout_no_wrap(candidate.clone(), font.clone(), TEXT_PRIMARY)
+            .size()
+            .x
+            <= max_width
+        {
+            return candidate;
+        }
+    }
+    "...".to_owned()
+}
+
+/// Crisp vector right arrow (avoids missing font glyph boxes on Windows/Linux).
+pub fn draw_arrow_right(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 20.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let c = rect.center();
+    let p = ui.painter();
+    let stroke = Stroke::new(1.5_f32, color);
+    p.line_segment(
+        [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 4.5, c.y)],
+        stroke,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + 1.0, c.y - 3.5), Pos2::new(c.x + 4.8, c.y)],
+        stroke,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + 1.0, c.y + 3.5), Pos2::new(c.x + 4.8, c.y)],
+        stroke,
+    );
+}
+
+/// Breeze button with smooth hover glow, press depth, and optional tooltip.
 pub fn breeze_button(
     ui: &mut Ui,
     id_salt: &str,
@@ -97,74 +197,307 @@ pub fn breeze_button(
     active: bool,
     accent: Color32,
     width: Option<f32>,
+    tooltip: &str,
 ) -> Response {
-    let font = FontId::proportional(12.5);
+    let font = FontId::proportional(12.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font, TEXT_PRIMARY);
+        .layout_no_wrap(label.to_owned(), font.clone(), TEXT_PRIMARY);
     let desired_w = width.unwrap_or_else(|| galley.size().x + 20.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(desired_w, 26.0), Sense::click());
 
-    let hover_t = ui.ctx().animate_bool_with_time(
-        ui.make_persistent_id((id_salt, "hover")),
+    let hover_t = smooth_bool(
+        ui.ctx(),
+        ui.make_persistent_id((id_salt, "h")),
         resp.hovered(),
-        0.14,
+        18.0,
     );
-    let active_t =
-        ui.ctx()
-            .animate_bool_with_time(ui.make_persistent_id((id_salt, "active")), active, 0.16);
+    let active_t = smooth_bool(
+        ui.ctx(),
+        ui.make_persistent_id((id_salt, "a")),
+        active,
+        15.0,
+    );
+    let press_t = smooth_bool(
+        ui.ctx(),
+        ui.make_persistent_id((id_salt, "p")),
+        resp.is_pointer_button_down_on(),
+        28.0,
+    );
 
     if ui.is_rect_visible(rect) {
+        let draw_rect = rect.shrink(0.5 * press_t);
         let base_bg = lerp_color(BG_SURFACE, BG_HOVER, hover_t);
         let active_bg = accent.gamma_multiply(0.22 + 0.08 * hover_t);
         let fill = lerp_color(base_bg, active_bg, active_t);
 
-        let base_border = lerp_color(BORDER_SUBTLE, accent.gamma_multiply(0.55), hover_t);
+        let base_border = lerp_color(BORDER_SUBTLE, accent.gamma_multiply(0.6), hover_t);
         let stroke_col = lerp_color(base_border, accent, active_t);
 
         let text_col = lerp_color(
             TEXT_MUTED,
             TEXT_PRIMARY,
-            (hover_t * 0.7 + active_t).min(1.0),
+            (hover_t * 0.75 + active_t).min(1.0),
         );
 
-        ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+        if hover_t > 0.02 || active_t > 0.02 {
+            let glow_alpha = ((hover_t * 0.10 + active_t * 0.14) * 255.0) as u8;
+            ui.painter().rect_stroke(
+                draw_rect.expand(1.5),
+                CornerRadius::same(6),
+                Stroke::new(
+                    2.0_f32,
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), glow_alpha),
+                ),
+                StrokeKind::Outside,
+            );
+        }
+
+        ui.painter()
+            .rect_filled(draw_rect, CornerRadius::same(5), fill);
         ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(4),
+            draw_rect,
+            CornerRadius::same(5),
             Stroke::new(1.0_f32, stroke_col),
             StrokeKind::Inside,
         );
         let text_pos = Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+            draw_rect.center().x - galley.size().x * 0.5,
+            draw_rect.center().y - galley.size().y * 0.5,
         );
         ui.painter().galley(
             text_pos,
             ui.painter()
-                .layout_no_wrap(label.to_owned(), FontId::proportional(12.5), text_col),
+                .layout_no_wrap(label.to_owned(), font, text_col),
             text_col,
         );
     }
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    attach_tooltip(resp, tooltip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Slim KDE Breeze toggle switch with smooth thumb travel.
-pub fn breeze_switch(ui: &mut Ui, id_salt: &str, value: &mut bool, label: &str) -> Response {
+/// Square button with crisp custom vector refresh icon and hover spin hint.
+pub fn breeze_refresh_button(ui: &mut Ui, id_salt: &str, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
+    let hover_t = smooth_bool(
+        ui.ctx(),
+        ui.make_persistent_id((id_salt, "rh")),
+        resp.hovered(),
+        18.0,
+    );
+    let press_t = smooth_bool(
+        ui.ctx(),
+        ui.make_persistent_id((id_salt, "rp")),
+        resp.is_pointer_button_down_on(),
+        26.0,
+    );
+
+    if ui.is_rect_visible(rect) {
+        let draw_rect = rect.shrink(0.5 * press_t);
+        let fill = lerp_color(BG_SURFACE, BG_HOVER, hover_t);
+        let border = lerp_color(BORDER_SUBTLE, BREEZE_BLUE.gamma_multiply(0.65), hover_t);
+        let icon_col = lerp_color(TEXT_MUTED, BREEZE_BLUE, hover_t);
+
+        ui.painter()
+            .rect_filled(draw_rect, CornerRadius::same(5), fill);
+        ui.painter().rect_stroke(
+            draw_rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+
+        let c = draw_rect.center();
+        let r = 5.2;
+        let rot = hover_t * 0.55 - press_t * 0.4;
+        let steps = 16;
+        let start = -0.35_f32 + rot;
+        let span = 4.55_f32;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let a = start + span * (i as f32 / steps as f32);
+            pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
+        }
+        ui.painter()
+            .add(egui::Shape::line(pts, Stroke::new(1.5_f32, icon_col)));
+
+        let tip_a = start + span;
+        let tip = Pos2::new(c.x + r * tip_a.cos(), c.y + r * tip_a.sin());
+        let tangent = Vec2::new(-tip_a.sin(), tip_a.cos());
+        let radial = Vec2::new(tip_a.cos(), tip_a.sin());
+        ui.painter().line_segment(
+            [tip, tip - tangent * 3.2 - radial * 2.4],
+            Stroke::new(1.5_f32, icon_col),
+        );
+        ui.painter().line_segment(
+            [tip, tip - tangent * 2.8 + radial * 2.6],
+            Stroke::new(1.5_f32, icon_col),
+        );
+    }
+
+    attach_tooltip(resp, tooltip).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Animated two-option segmented tab switcher with sliding pill highlight.
+pub fn breeze_segmented(
+    ui: &mut Ui,
+    id_salt: &str,
+    left_label: &str,
+    right_label: &str,
+    right_active: bool,
+) -> (Response, Response) {
+    let font = FontId::proportional(12.0);
+    let w1 = ui
+        .painter()
+        .layout_no_wrap(left_label.to_owned(), font.clone(), TEXT_PRIMARY)
+        .size()
+        .x
+        + 20.0;
+    let w2 = ui
+        .painter()
+        .layout_no_wrap(right_label.to_owned(), font.clone(), TEXT_PRIMARY)
+        .size()
+        .x
+        + 20.0;
+    let total_w = w1 + w2 + 4.0;
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(total_w, 26.0), Sense::hover());
+    let r_left_rect = Rect::from_min_size(outer.min + Vec2::new(2.0, 2.0), Vec2::new(w1, 22.0));
+    let r_right_rect =
+        Rect::from_min_size(outer.min + Vec2::new(2.0 + w1, 2.0), Vec2::new(w2, 22.0));
+
+    let resp_l = ui.interact(
+        r_left_rect,
+        ui.make_persistent_id((id_salt, "l")),
+        Sense::click(),
+    );
+    let resp_r = ui.interact(
+        r_right_rect,
+        ui.make_persistent_id((id_salt, "r")),
+        Sense::click(),
+    );
+
+    let slide_t = smooth_bool(
+        ui.ctx(),
+        ui.make_persistent_id((id_salt, "slide")),
+        right_active,
+        18.0,
+    );
+    let hl = smooth_bool(
+        ui.ctx(),
+        ui.make_persistent_id((id_salt, "hl")),
+        resp_l.hovered(),
+        18.0,
+    );
+    let hr = smooth_bool(
+        ui.ctx(),
+        ui.make_persistent_id((id_salt, "hr")),
+        resp_r.hovered(),
+        18.0,
+    );
+
+    if ui.is_rect_visible(outer) {
+        ui.painter()
+            .rect_filled(outer, CornerRadius::same(6), BG_WINDOW);
+        ui.painter().rect_stroke(
+            outer,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            StrokeKind::Inside,
+        );
+
+        let pill_x = egui::lerp(r_left_rect.left()..=r_right_rect.left(), slide_t);
+        let pill_w = egui::lerp(r_left_rect.width()..=r_right_rect.width(), slide_t);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(pill_x, r_left_rect.top()),
+            Vec2::new(pill_w, r_left_rect.height()),
+        );
+        ui.painter().rect_filled(
+            pill_rect,
+            CornerRadius::same(4),
+            BREEZE_BLUE.gamma_multiply(0.24),
+        );
+        ui.painter().rect_stroke(
+            pill_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, BREEZE_BLUE.gamma_multiply(0.85)),
+            StrokeKind::Inside,
+        );
+
+        let c_l = lerp_color(
+            TEXT_MUTED,
+            TEXT_PRIMARY,
+            ((1.0 - slide_t) + hl * 0.6).min(1.0),
+        );
+        let c_r = lerp_color(TEXT_MUTED, TEXT_PRIMARY, (slide_t + hr * 0.6).min(1.0));
+
+        let g_l = ui
+            .painter()
+            .layout_no_wrap(left_label.to_owned(), font.clone(), c_l);
+        ui.painter().galley(
+            Pos2::new(
+                r_left_rect.center().x - g_l.size().x * 0.5,
+                r_left_rect.center().y - g_l.size().y * 0.5,
+            ),
+            g_l,
+            c_l,
+        );
+        let g_r = ui
+            .painter()
+            .layout_no_wrap(right_label.to_owned(), font, c_r);
+        ui.painter().galley(
+            Pos2::new(
+                r_right_rect.center().x - g_r.size().x * 0.5,
+                r_right_rect.center().y - g_r.size().y * 0.5,
+            ),
+            g_r,
+            c_r,
+        );
+    }
+
+    (
+        resp_l.on_hover_cursor(egui::CursorIcon::PointingHand),
+        resp_r.on_hover_cursor(egui::CursorIcon::PointingHand),
+    )
+}
+
+/// Slim KDE Breeze toggle switch with smooth thumb travel and tooltip.
+pub fn breeze_switch(
+    ui: &mut Ui,
+    id_salt: &str,
+    value: &mut bool,
+    label: &str,
+    tooltip: &str,
+) -> Response {
     let desired = Vec2::new(32.0, 18.0);
     ui.horizontal(|ui| {
-        let (rect, r) = ui.allocate_exact_size(desired, Sense::click());
-        if r.clicked() {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (rect, mut r) = ui.allocate_exact_size(desired, Sense::click());
+        let lbl_r = if !label.is_empty() {
+            Some(
+                ui.add(
+                    egui::Label::new(egui::RichText::new(label).size(12.0).color(TEXT_MUTED))
+                        .sense(Sense::click()),
+                ),
+            )
+        } else {
+            None
+        };
+        let hovered = r.hovered() || lbl_r.as_ref().is_some_and(Response::hovered);
+        if r.clicked() || lbl_r.as_ref().is_some_and(Response::clicked) {
             *value = !*value;
+            r.mark_changed();
         }
-        let t =
-            ui.ctx()
-                .animate_bool_with_time(ui.make_persistent_id((id_salt, "sw")), *value, 0.15);
-        let h = ui.ctx().animate_bool_with_time(
+        let t = smooth_bool(
+            ui.ctx(),
+            ui.make_persistent_id((id_salt, "sw")),
+            *value,
+            18.0,
+        );
+        let h = smooth_bool(
+            ui.ctx(),
             ui.make_persistent_id((id_salt, "swh")),
-            r.hovered(),
-            0.12,
+            hovered,
+            18.0,
         );
         if ui.is_rect_visible(rect) {
             let track = lerp_color(
@@ -182,105 +515,280 @@ pub fn breeze_switch(ui: &mut Ui, id_salt: &str, value: &mut bool, label: &str) 
             );
             let cx = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
             let thumb = lerp_color(TEXT_MUTED, BREEZE_BLUE, t);
+            if h > 0.02 {
+                let halo = Color32::from_rgba_unmultiplied(
+                    BREEZE_BLUE.r(),
+                    BREEZE_BLUE.g(),
+                    BREEZE_BLUE.b(),
+                    (h * 45.0) as u8,
+                );
+                ui.painter()
+                    .circle_filled(Pos2::new(cx, rect.center().y), 8.0, halo);
+            }
             ui.painter()
                 .circle_filled(Pos2::new(cx, rect.center().y), 5.5 + 0.5 * h, thumb);
         }
-        if !label.is_empty() {
-            ui.label(egui::RichText::new(label).size(12.0).color(TEXT_MUTED));
-        }
-        r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        let resp = match lbl_r {
+            Some(lr) => r.union(lr),
+            None => r,
+        };
+        attach_tooltip(resp, tooltip).on_hover_cursor(egui::CursorIcon::PointingHand)
     })
     .inner
 }
 
-/// Minimalist Breeze slider with thin track, hover-expanding thumb, and Hack numeric readout.
-pub fn breeze_slider(
-    ui: &mut Ui,
-    id_salt: &str,
-    label: &str,
-    value: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    unit: &str,
-    decimals: usize,
-) -> bool {
-    let mut changed = false;
+pub struct SliderSpec<'a> {
+    pub id_salt: &'a str,
+    pub label: &'a str,
+    pub range: std::ops::RangeInclusive<f32>,
+    pub default_value: f32,
+    pub unit: &'a str,
+    pub decimals: usize,
+    pub label_width: f32,
+    pub value_width: f32,
+    pub enabled: bool,
+    pub tooltip: &'a str,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct SliderOutcome {
+    pub changed: bool,
+    pub drag_started: bool,
+    pub dragging: bool,
+    pub drag_stopped: bool,
+    pub reset_clicked: bool,
+}
+
+/// Smooth aligned slider with Shift fine-tuning, double-click reset, and designer hover/glow.
+pub fn breeze_slider(ui: &mut Ui, spec: SliderSpec<'_>, value: &mut f32) -> SliderOutcome {
+    let mut out = SliderOutcome::default();
+    let row_h = 22.0;
+
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(124.0, 20.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(egui::RichText::new(label).size(12.0).color(TEXT_PRIMARY));
-            },
-        );
+        ui.spacing_mut().item_spacing.x = 6.0;
 
-        let min = *range.start();
-        let max = *range.end();
-        let avail_w = (ui.available_width() - 62.0).max(60.0);
-        let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(avail_w, 20.0), Sense::click_and_drag());
-
-        if (resp.dragged() || resp.clicked())
-            && let Some(pos) = resp.interact_pointer_pos()
-        {
-            let frac = ((pos.x - (rect.left() + 6.0)) / (rect.width() - 12.0)).clamp(0.0, 1.0);
-            let next = min + (max - min) * frac;
-            if (next - *value).abs() > 1e-4 {
-                *value = next;
-                changed = true;
-            }
+        // 1. Exact fixed-width label box so every slider track starts at the exact same X
+        let (label_rect, label_resp) =
+            ui.allocate_exact_size(Vec2::new(spec.label_width, row_h), Sense::hover());
+        let label_col = if spec.enabled {
+            TEXT_PRIMARY
+        } else {
+            TEXT_FAINT
+        };
+        if ui.is_rect_visible(label_rect) {
+            let galley = ui.painter().layout_no_wrap(
+                spec.label.to_owned(),
+                FontId::proportional(12.0),
+                label_col,
+            );
+            ui.painter().galley(
+                Pos2::new(
+                    label_rect.left(),
+                    label_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                label_col,
+            );
         }
 
-        let frac = ((*value - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
-        let hover_t = ui.ctx().animate_bool_with_time(
-            ui.make_persistent_id((id_salt, "slh")),
-            resp.hovered() || resp.dragged(),
-            0.12,
+        // 2. Track allocation (takes remaining width minus exact value box)
+        let min = *spec.range.start();
+        let max = *spec.range.end();
+        let range_span = (max - min).max(1e-6);
+        let avail_w = (ui.available_width() - spec.value_width - 6.0).max(64.0);
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::click_and_drag());
+
+        let x0 = rect.left() + 7.0;
+        let x1 = rect.right() - 7.0;
+        let span_px = (x1 - x0).max(1.0);
+        let shift_held = ui.input(|i| i.modifiers.shift);
+
+        let cur_frac = (*value - min) / range_span;
+        let mut apply_frac = |f: f32| {
+            let next = min + range_span * f.clamp(0.0, 1.0);
+            if (next - *value).abs() > 1e-4 {
+                *value = next;
+                out.changed = true;
+            }
+        };
+
+        if resp.double_clicked() {
+            let def = spec.default_value.clamp(min, max);
+            if (def - *value).abs() > 1e-4 {
+                *value = def;
+                out.changed = true;
+                out.reset_clicked = true;
+            }
+        } else {
+            if resp.drag_started() {
+                out.drag_started = true;
+                if shift_held {
+                    let dx = resp.drag_delta().x;
+                    if dx.abs() > 0.0 {
+                        apply_frac(cur_frac + (dx / span_px) * 0.18);
+                    }
+                } else if let Some(pos) = resp.interact_pointer_pos() {
+                    apply_frac((pos.x - x0) / span_px);
+                }
+            } else if resp.dragged() {
+                let dx = resp.drag_delta().x;
+                if dx.abs() > 0.0 {
+                    let scale = if shift_held { 0.18 } else { 1.0 };
+                    apply_frac(cur_frac + (dx / span_px) * scale);
+                }
+            } else if resp.clicked()
+                && !shift_held
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                apply_frac((pos.x - x0) / span_px);
+            }
+
+            if resp.drag_stopped() {
+                out.drag_stopped = true;
+            }
+        }
+        out.dragging = resp.dragged();
+
+        let target_frac = ((*value - min) / range_span).clamp(0.0, 1.0);
+        let disp_frac = smooth_towards(
+            ui.ctx(),
+            ui.make_persistent_id((spec.id_salt, "pos")),
+            target_frac,
+            28.0,
+        );
+        let active_drag = resp.dragged();
+        let hover_t = smooth_bool(
+            ui.ctx(),
+            ui.make_persistent_id((spec.id_salt, "slh")),
+            resp.hovered() || active_drag,
+            20.0,
+        );
+        let drag_t = smooth_bool(
+            ui.ctx(),
+            ui.make_persistent_id((spec.id_salt, "sld")),
+            active_drag,
+            24.0,
+        );
+        let fine_t = smooth_bool(
+            ui.ctx(),
+            ui.make_persistent_id((spec.id_salt, "slf")),
+            active_drag && shift_held,
+            22.0,
         );
 
         if ui.is_rect_visible(rect) {
             let track_y = rect.center().y;
-            let x0 = rect.left() + 6.0;
-            let x1 = rect.right() - 6.0;
-            let kx = egui::lerp(x0..=x1, frac);
+            let kx = egui::lerp(x0..=x1, disp_frac);
+            let track_accent = if spec.enabled {
+                lerp_color(BREEZE_BLUE, BREEZE_CYAN, fine_t)
+            } else {
+                TEXT_FAINT
+            };
 
             let track_rect =
-                Rect::from_min_max(Pos2::new(x0, track_y - 1.5), Pos2::new(x1, track_y + 1.5));
+                Rect::from_min_max(Pos2::new(x0, track_y - 2.0), Pos2::new(x1, track_y + 2.0));
             ui.painter()
-                .rect_filled(track_rect, CornerRadius::same(2), BORDER_SUBTLE);
+                .rect_filled(track_rect, CornerRadius::same(2), BG_WINDOW);
+            ui.painter().rect_stroke(
+                track_rect,
+                CornerRadius::same(2),
+                Stroke::new(0.8_f32, BORDER_SUBTLE),
+                StrokeKind::Inside,
+            );
 
-            let fill_rect =
-                Rect::from_min_max(Pos2::new(x0, track_y - 1.5), Pos2::new(kx, track_y + 1.5));
-            ui.painter()
-                .rect_filled(fill_rect, CornerRadius::same(2), BREEZE_BLUE);
+            if kx > x0 + 0.5 {
+                let fill_rect =
+                    Rect::from_min_max(Pos2::new(x0, track_y - 2.0), Pos2::new(kx, track_y + 2.0));
+                ui.painter()
+                    .rect_filled(fill_rect, CornerRadius::same(2), track_accent);
+            }
 
-            let r_outer = 5.0 + 1.5 * hover_t;
+            if hover_t > 0.02 {
+                let halo_r = 7.5 + 3.0 * hover_t + 1.5 * drag_t;
+                let halo_alpha = ((0.14 * hover_t + 0.16 * drag_t) * 255.0) as u8;
+                ui.painter().circle_filled(
+                    Pos2::new(kx, track_y),
+                    halo_r,
+                    Color32::from_rgba_unmultiplied(
+                        track_accent.r(),
+                        track_accent.g(),
+                        track_accent.b(),
+                        halo_alpha,
+                    ),
+                );
+            }
+
+            let r_outer = 5.0 + 1.4 * hover_t + 0.6 * drag_t;
+            let thumb_stroke = lerp_color(
+                if spec.enabled {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_FAINT
+                },
+                track_accent,
+                (hover_t * 0.8 + drag_t).min(1.0),
+            );
             ui.painter()
                 .circle_filled(Pos2::new(kx, track_y), r_outer, BG_CARD);
             ui.painter().circle_stroke(
                 Pos2::new(kx, track_y),
                 r_outer,
-                Stroke::new(1.5_f32, lerp_color(TEXT_PRIMARY, BREEZE_BLUE, hover_t)),
+                Stroke::new(1.6_f32 + 0.4 * fine_t, thumb_stroke),
+            );
+
+            if drag_t > 0.05 {
+                ui.painter().circle_filled(
+                    Pos2::new(kx, track_y),
+                    2.0 * drag_t,
+                    lerp_color(track_accent, Color32::WHITE, fine_t * 0.6),
+                );
+            }
+        }
+
+        // 3. Exact fixed-width monospace value box
+        let val_text = if spec.decimals == 0 {
+            format!("{:.0}{}", *value, spec.unit)
+        } else {
+            format!("{:.prec$}{}", *value, spec.unit, prec = spec.decimals)
+        };
+        let (val_rect, val_resp) =
+            ui.allocate_exact_size(Vec2::new(spec.value_width, row_h), Sense::hover());
+        if ui.is_rect_visible(val_rect) {
+            let val_col = if !spec.enabled {
+                TEXT_FAINT
+            } else {
+                lerp_color(
+                    lerp_color(TEXT_MUTED, TEXT_PRIMARY, hover_t),
+                    BREEZE_CYAN,
+                    fine_t,
+                )
+            };
+            let g = ui
+                .painter()
+                .layout_no_wrap(val_text, FontId::monospace(11.5), val_col);
+            ui.painter().galley(
+                Pos2::new(
+                    val_rect.right() - g.size().x,
+                    val_rect.center().y - g.size().y * 0.5,
+                ),
+                g,
+                val_col,
             );
         }
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-        let text = if decimals == 0 {
-            format!("{:.0}{}", *value, unit)
-        } else {
-            format!("{:.prec$}{}", *value, unit, prec = decimals)
-        };
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(text)
-                    .font(FontId::monospace(11.5))
-                    .color(TEXT_MUTED),
-            );
-        });
+        attach_tooltip(label_resp, spec.tooltip);
+        attach_tooltip(
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand),
+            spec.tooltip,
+        );
+        attach_tooltip(val_resp, spec.tooltip);
     });
-    changed
+
+    out
 }
 
-/// Smooth horizontal meter bar with Hack dB readout.
+/// Smooth horizontal level meter with fixed label/readout columns and hover tooltip.
 pub fn breeze_meter(
     ui: &mut Ui,
     id_salt: &str,
@@ -289,26 +797,34 @@ pub fn breeze_meter(
     readout: &str,
     fill_color: Color32,
     invert_from_right: bool,
+    tooltip: &str,
 ) {
     let target = norm.clamp(0.0, 1.0);
-    let animated =
-        ui.ctx()
-            .animate_value_with_time(ui.make_persistent_id((id_salt, "mtr")), target, 0.08);
+    let animated = smooth_towards(
+        ui.ctx(),
+        ui.make_persistent_id((id_salt, "mtr")),
+        target,
+        24.0,
+    );
 
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(36.0, 14.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(label)
-                        .font(FontId::monospace(11.0))
-                        .color(TEXT_MUTED),
-                );
-            },
-        );
-        let w = (ui.available_width() - 68.0).max(50.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), Sense::hover());
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (lbl_rect, lbl_resp) = ui.allocate_exact_size(Vec2::new(62.0, 15.0), Sense::hover());
+        if ui.is_rect_visible(lbl_rect) {
+            let g = ui.painter().layout_no_wrap(
+                label.to_owned(),
+                FontId::proportional(11.5),
+                TEXT_MUTED,
+            );
+            ui.painter().galley(
+                Pos2::new(lbl_rect.left(), lbl_rect.center().y - g.size().y * 0.5),
+                g,
+                TEXT_MUTED,
+            );
+        }
+
+        let w = (ui.available_width() - 64.0).max(50.0);
+        let (rect, bar_resp) = ui.allocate_exact_size(Vec2::new(w, 6.0), Sense::hover());
         if ui.is_rect_visible(rect) {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(3), BG_WINDOW);
@@ -328,12 +844,26 @@ pub fn breeze_meter(
                     .rect_filled(fill_rect, CornerRadius::same(3), fill_color);
             }
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(readout)
-                    .font(FontId::monospace(11.0))
-                    .color(TEXT_MUTED),
+
+        let (val_rect, val_resp) = ui.allocate_exact_size(Vec2::new(58.0, 15.0), Sense::hover());
+        if ui.is_rect_visible(val_rect) {
+            let g = ui.painter().layout_no_wrap(
+                readout.to_owned(),
+                FontId::monospace(11.0),
+                TEXT_MUTED,
             );
-        });
+            ui.painter().galley(
+                Pos2::new(
+                    val_rect.right() - g.size().x,
+                    val_rect.center().y - g.size().y * 0.5,
+                ),
+                g,
+                TEXT_MUTED,
+            );
+        }
+
+        attach_tooltip(lbl_resp, tooltip);
+        attach_tooltip(bar_resp, tooltip);
+        attach_tooltip(val_resp, tooltip);
     });
 }

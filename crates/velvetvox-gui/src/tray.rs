@@ -22,13 +22,17 @@ impl TrayController {
     pub fn new(initial_status: EngineStatus) -> Result<Self, String> {
         let open_item = MenuItem::new("Открыть VelvetVox", true, None);
         let bypass_item = CheckMenuItem::new(
-            "Bypass (До / После)",
+            "Сравнить (До / После)",
             true,
             initial_status == EngineStatus::Bypass,
             None,
         );
-        let mute_item =
-            CheckMenuItem::new("Mute", true, initial_status == EngineStatus::Muted, None);
+        let mute_item = CheckMenuItem::new(
+            "Заглушить",
+            true,
+            initial_status == EngineStatus::Muted,
+            None,
+        );
         let quit_item = MenuItem::new("Выход", true, None);
 
         let menu = Menu::new();

@@ -649,7 +649,7 @@ fn render_loop(
         let Some((device, info)) = found else {
             // Virtual cable not available yet: drain capture and keep meters + Sound Check alive!
             if let Ok(mut inv) = inventory.lock() {
-                inv.active_output_name = "VB-Cable не найден (перезагрузка / установка)".into();
+                inv.active_output_name = "Виртуальный выход не найден".into();
                 inv.output_sample_rate = 0;
             }
             let block = 480; // 10ms @ 48kHz
