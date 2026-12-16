@@ -3724,6 +3724,7 @@ name = "velvetvox-gui"
 version = "0.1.1"
 dependencies = [
  "eframe",
+ "raw-window-handle",
  "ringbuf",
  "tray-icon",
  "velvetvox-core",

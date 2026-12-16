@@ -13,6 +13,7 @@ velvetvox-core = { path = "../velvetvox-core" }
 ringbuf.workspace = true
 eframe.workspace = true
 tray-icon.workspace = true
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true

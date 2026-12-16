@@ -1,25 +1,63 @@
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use velvetvox_core::state::EngineStatus;
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
+use eframe::egui;
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use velvetvox_core::state::{EngineStatus, SharedEngineState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Open,
-    ToggleBypass,
-    ToggleMute,
+    SyncStatus,
     Quit,
 }
 
 pub struct TrayController {
     icon: TrayIcon,
     last_status: EngineStatus,
-    open_id: MenuId,
     bypass_item: CheckMenuItem,
     mute_item: CheckMenuItem,
-    quit_id: MenuId,
+    actions: Arc<Mutex<VecDeque<TrayAction>>>,
+}
+
+#[cfg(windows)]
+fn wake_hidden_hwnd(hwnd: Option<isize>, ctx: &egui::Context, show_window: bool) {
+    if let Some(raw) = hwnd {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, PostMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_PAINT,
+        };
+        let h = HWND(raw as *mut core::ffi::c_void);
+        unsafe {
+            if show_window {
+                let _ = ShowWindow(h, SW_SHOW);
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(h);
+            }
+            let _ = PostMessageW(Some(h), WM_PAINT, WPARAM(0), LPARAM(0));
+        }
+    }
+    ctx.request_repaint();
+}
+
+#[cfg(not(windows))]
+fn wake_hidden_hwnd(_hwnd: Option<isize>, ctx: &egui::Context, _show_window: bool) {
+    ctx.request_repaint();
 }
 
 impl TrayController {
-    pub fn new(initial_status: EngineStatus) -> Result<Self, String> {
+    pub fn new(
+        state: Arc<SharedEngineState>,
+        ctx: egui::Context,
+        hwnd: Option<isize>,
+    ) -> Result<Self, String> {
+        let initial_status = state.status();
         let open_item = MenuItem::new("Открыть VelvetVox", true, None);
         let bypass_item = CheckMenuItem::new(
             "Сравнить (До / После)",
@@ -52,13 +90,65 @@ impl TrayController {
             .build()
             .map_err(|e| e.to_string())?;
 
+        let actions = Arc::new(Mutex::new(VecDeque::new()));
+        let open_id = open_item.id().clone();
+        let bypass_id = bypass_item.id().clone();
+        let mute_id = mute_item.id().clone();
+        let quit_id = quit_item.id().clone();
+
+        let actions_tray = Arc::clone(&actions);
+        let ctx_tray = ctx.clone();
+        TrayIconEvent::set_event_handler(Some(move |ev| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                if let Ok(mut q) = actions_tray.lock() {
+                    q.push_back(TrayAction::Open);
+                }
+                wake_hidden_hwnd(hwnd, &ctx_tray, true);
+            }
+        }));
+
+        let actions_menu = Arc::clone(&actions);
+        let ctx_menu = ctx;
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            let (action, show_window) = if ev.id == open_id {
+                (TrayAction::Open, true)
+            } else if ev.id == bypass_id {
+                let prev = state.bypass.load(Ordering::Relaxed);
+                state.bypass.store(!prev, Ordering::Relaxed);
+                (TrayAction::SyncStatus, false)
+            } else if ev.id == mute_id {
+                let prev = state.muted.load(Ordering::Relaxed);
+                state.muted.store(!prev, Ordering::Relaxed);
+                (TrayAction::SyncStatus, false)
+            } else if ev.id == quit_id {
+                (TrayAction::Quit, false)
+            } else {
+                return;
+            };
+            if let Ok(mut q) = actions_menu.lock() {
+                q.push_back(action);
+            }
+            wake_hidden_hwnd(hwnd, &ctx_menu, show_window);
+            if action == TrayAction::Quit {
+                // Fallback exit if Windows suppresses WM_PAINT while the HWND is hidden
+                thread::spawn(|| {
+                    thread::sleep(Duration::from_millis(150));
+                    std::process::exit(0);
+                });
+            }
+        }));
+
         Ok(Self {
             icon,
             last_status: initial_status,
-            open_id: open_item.id().clone(),
             bypass_item,
             mute_item,
-            quit_id: quit_item.id().clone(),
+            actions,
         })
     }
 
@@ -77,29 +167,10 @@ impl TrayController {
     }
 
     pub fn poll_actions(&self) -> Vec<TrayAction> {
-        let mut actions = Vec::new();
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                actions.push(TrayAction::Open);
-            }
-        }
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.open_id {
-                actions.push(TrayAction::Open);
-            } else if ev.id == *self.bypass_item.id() {
-                actions.push(TrayAction::ToggleBypass);
-            } else if ev.id == *self.mute_item.id() {
-                actions.push(TrayAction::ToggleMute);
-            } else if ev.id == self.quit_id {
-                actions.push(TrayAction::Quit);
-            }
-        }
-        actions
+        let Ok(mut q) = self.actions.lock() else {
+            return Vec::new();
+        };
+        q.drain(..).collect()
     }
 }
 

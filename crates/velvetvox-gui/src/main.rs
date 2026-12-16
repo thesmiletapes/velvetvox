@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Layout, Pos2, Sense, Vec2};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use velvetvox_core::config::AppConfig;
 use velvetvox_core::params::{BasicMacros, DspHistory, DspParams};
 use velvetvox_core::state::{EngineStatus, MetersSnapshot, SharedEngineState, SoundCheckMode};
@@ -104,7 +105,11 @@ impl VelvetVoxApp {
             },
         );
 
-        let tray = TrayController::new(state.status()).ok();
+        let hwnd = cc.window_handle().ok().and_then(|wh| match wh.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        });
+        let tray = TrayController::new(Arc::clone(&state), cc.egui_ctx.clone(), hwnd).ok();
         let macros = BasicMacros::from_params(&config.dsp);
         let inventory = engine.inventory();
 
@@ -219,35 +224,35 @@ impl VelvetVoxApp {
     }
 
     fn handle_tray_events(&mut self, ctx: &egui::Context) {
-        let Some(tray) = self.tray.as_mut() else {
-            return;
+        let actions = {
+            let Some(tray) = self.tray.as_ref() else {
+                return;
+            };
+            tray.poll_actions()
         };
-        let status = self.state.status();
-        let bypass = self.state.bypass.load(Ordering::Relaxed);
-        let muted = self.state.muted.load(Ordering::Relaxed);
-        tray.sync_status(status, bypass, muted);
 
-        for act in tray.poll_actions() {
+        for act in actions {
             match act {
                 TrayAction::Open => {
                     self.window_visible = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                TrayAction::ToggleBypass => {
-                    let prev = self.state.bypass.load(Ordering::Relaxed);
-                    self.state.bypass.store(!prev, Ordering::Relaxed);
-                }
-                TrayAction::ToggleMute => {
-                    let prev = self.state.muted.load(Ordering::Relaxed);
-                    self.state.muted.store(!prev, Ordering::Relaxed);
-                }
+                TrayAction::SyncStatus => {}
                 TrayAction::Quit => {
                     self.flush_config_if_needed(true);
+                    self.tray = None;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     std::process::exit(0);
                 }
             }
+        }
+
+        if let Some(tray) = self.tray.as_mut() {
+            let status = self.state.status();
+            let bypass = self.state.bypass.load(Ordering::Relaxed);
+            let muted = self.state.muted.load(Ordering::Relaxed);
+            tray.sync_status(status, bypass, muted);
         }
     }
 
