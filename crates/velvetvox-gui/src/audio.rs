@@ -4,7 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ringbuf::traits::{Consumer, Observer, Producer};
-use velvetvox_core::audio_buf::{AudioRing, DriftResampler, LoopBuffer, pull_mono_with_underrun};
+use velvetvox_core::audio_buf::{AudioRing, DriftResampler, JitterPull, LoopBuffer};
 use velvetvox_core::dsp::DspChain;
 use velvetvox_core::params::{
     DEFAULT_INPUT_HINT, DEFAULT_MONITOR_HINT, DEFAULT_OUTPUT_HINT, TARGET_SAMPLE_RATE,
@@ -414,6 +414,19 @@ impl Drop for AudioEngine {
     }
 }
 
+const RING_TARGET_SAMPLES: usize = 720; // 15 ms @ 48 kHz jitter margin
+const RING_MAX_SAMPLES: usize = 2_400; // 50 ms @ 48 kHz ceiling
+
+#[inline]
+fn prime_silence(ren_client: &IAudioRenderClient, frames: u32, fmt: StreamFormat) {
+    if let Ok(buf) = unsafe { ren_client.GetBuffer(frames) } {
+        for i in 0..frames as usize {
+            write_duplicated_mono(buf, i, 0.0, fmt);
+        }
+        let _ = unsafe { ren_client.ReleaseBuffer(frames, 0) };
+    }
+}
+
 #[inline]
 fn read_sample(data: *const u8, frame: usize, ch: usize, fmt: StreamFormat) -> f32 {
     let channels = usize::from(fmt.channels.max(1));
@@ -526,6 +539,7 @@ fn capture_loop(
             inv.vb_cable_present = vb_present;
         }
 
+        resampler.reset();
         resampler.set_input_rate(fmt.sample_rate);
         if unsafe { client.Start() }.is_err() {
             thread::sleep(Duration::from_millis(500));
@@ -573,6 +587,7 @@ fn capture_loop(
                 let frames = num_frames as usize;
                 let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
 
+                resampler.update_drift(cap_prod.occupied_len(), RING_TARGET_SAMPLES);
                 let mut offset = 0;
                 while offset < frames {
                     let chunk = (frames - offset).min(scratch.len());
@@ -606,6 +621,27 @@ fn capture_loop(
     }
 }
 
+fn write_render_frames(
+    ren_client: &IAudioRenderClient,
+    samples: &[f32],
+    send_live: bool,
+    fmt: StreamFormat,
+) -> bool {
+    let Ok(dst) = (unsafe { ren_client.GetBuffer(samples.len() as u32) }) else {
+        return false;
+    };
+    if send_live {
+        for (i, &s) in samples.iter().enumerate() {
+            write_duplicated_mono(dst, i, s, fmt);
+        }
+    } else {
+        for i in 0..samples.len() {
+            write_duplicated_mono(dst, i, 0.0, fmt);
+        }
+    }
+    unsafe { ren_client.ReleaseBuffer(samples.len() as u32, 0) }.is_ok()
+}
+
 fn render_loop(
     stop: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
@@ -621,6 +657,7 @@ fn render_loop(
     let mut dsp = DspChain::new(TARGET_SAMPLE_RATE as f32);
     let mut loop_buf = LoopBuffer::new();
     let mut prev_sc = SoundCheckMode::Off;
+    let mut cap_pull = JitterPull::new(RING_TARGET_SAMPLES, RING_MAX_SAMPLES);
     let mut mono_buf = [0.0_f32; 4096];
 
     while !stop.load(Ordering::Relaxed) {
@@ -660,6 +697,7 @@ fn render_loop(
                     &mut loop_buf,
                     &mut prev_sc,
                     &mut cap_cons,
+                    &mut cap_pull,
                     &mut mon_prod,
                     &mut mono_buf[..block],
                     10.0,
@@ -687,13 +725,8 @@ fn render_loop(
             inv.output_sample_rate = fmt.sample_rate;
         }
 
-        // Prime buffer with silence before Start
-        if let Ok(buf) = unsafe { ren_client.GetBuffer(buf_frames) } {
-            for i in 0..buf_frames as usize {
-                write_duplicated_mono(buf, i, 0.0, fmt);
-            }
-            let _ = unsafe { ren_client.ReleaseBuffer(buf_frames, 0) };
-        }
+        prime_silence(&ren_client, buf_frames, fmt);
+        cap_pull.reset();
 
         if unsafe { client.Start() }.is_err() {
             thread::sleep(Duration::from_millis(500));
@@ -701,8 +734,7 @@ fn render_loop(
         }
 
         let mut resampler = DriftResampler::new(TARGET_SAMPLE_RATE, fmt.sample_rate);
-        let mut resamp_ring = AudioRing::split(8192);
-        let mut out_tmp = [0.0_f32; 4096];
+        let mut out_tmp = [0.0_f32; 2048];
 
         while !stop.load(Ordering::Relaxed) && generation.load(Ordering::Relaxed) == gen_now {
             let wait = unsafe { WaitForSingleObject(event.0, 250) };
@@ -718,7 +750,7 @@ fn render_loop(
             if avail == 0 {
                 continue;
             }
-            let frames = avail.min(mono_buf.len());
+            let frames = avail.min(out_tmp.len());
             let latency_ms = (buf_frames as f32 / fmt.sample_rate.max(1) as f32) * 1000.0 * 2.0;
 
             if fmt.sample_rate == TARGET_SAMPLE_RATE {
@@ -728,52 +760,38 @@ fn render_loop(
                     &mut loop_buf,
                     &mut prev_sc,
                     &mut cap_cons,
+                    &mut cap_pull,
                     &mut mon_prod,
                     &mut mono_buf[..frames],
                     latency_ms,
                 );
-
-                let Ok(dst) = (unsafe { ren_client.GetBuffer(frames as u32) }) else {
-                    break;
-                };
-                if send_live {
-                    for (i, &s) in mono_buf[..frames].iter().enumerate() {
-                        write_duplicated_mono(dst, i, s, fmt);
-                    }
-                } else {
-                    for i in 0..frames {
-                        write_duplicated_mono(dst, i, 0.0, fmt);
-                    }
-                }
-                if unsafe { ren_client.ReleaseBuffer(frames as u32, 0) }.is_err() {
+                if !write_render_frames(&ren_client, &mono_buf[..frames], send_live, fmt) {
                     break;
                 }
             } else {
                 // Rare non-48kHz render endpoint fallback
-                let need_48k = ((frames as f64 * f64::from(TARGET_SAMPLE_RATE)
-                    / f64::from(fmt.sample_rate))
-                .ceil() as usize)
-                    .clamp(1, mono_buf.len());
-                let send_live = process_render_block(
-                    &state,
-                    &mut dsp,
-                    &mut loop_buf,
-                    &mut prev_sc,
-                    &mut cap_cons,
-                    &mut mon_prod,
-                    &mut mono_buf[..need_48k],
-                    latency_ms,
-                );
-                resampler.push_resampled(&mono_buf[..need_48k], &mut resamp_ring.0);
-                let _ = pull_mono_with_underrun(&mut resamp_ring.1, &mut out_tmp[..frames]);
-
-                let Ok(dst) = (unsafe { ren_client.GetBuffer(frames as u32) }) else {
-                    break;
+                let need_48k = resampler.needed_input(frames).min(mono_buf.len());
+                let send_live = if need_48k > 0 {
+                    process_render_block(
+                        &state,
+                        &mut dsp,
+                        &mut loop_buf,
+                        &mut prev_sc,
+                        &mut cap_cons,
+                        &mut cap_pull,
+                        &mut mon_prod,
+                        &mut mono_buf[..need_48k],
+                        latency_ms,
+                    )
+                } else {
+                    !state.muted.load(Ordering::Relaxed)
+                        && !matches!(
+                            state.soundcheck(),
+                            SoundCheckMode::LoopRecord | SoundCheckMode::LoopPlay
+                        )
                 };
-                for (i, &s) in out_tmp[..frames].iter().enumerate() {
-                    write_duplicated_mono(dst, i, if send_live { s } else { 0.0 }, fmt);
-                }
-                if unsafe { ren_client.ReleaseBuffer(frames as u32, 0) }.is_err() {
+                resampler.resample_exact(&mono_buf[..need_48k], &mut out_tmp[..frames]);
+                if !write_render_frames(&ren_client, &out_tmp[..frames], send_live, fmt) {
                     break;
                 }
             }
@@ -793,6 +811,7 @@ fn process_render_block(
     loop_buf: &mut LoopBuffer,
     prev_sc: &mut SoundCheckMode,
     cap_cons: &mut ringbuf::HeapCons<f32>,
+    cap_pull: &mut JitterPull,
     mon_prod: &mut ringbuf::HeapProd<f32>,
     mono_buf: &mut [f32],
     latency_ms: f32,
@@ -811,17 +830,11 @@ fn process_render_block(
         *prev_sc = sc;
     }
 
-    // Always drain live capture ring buffer to avoid stale build-up
-    let cap_occ = pull_mono_with_underrun(cap_cons, mono_buf);
-    // Keep ring buffer lean if capture drifted ahead (> 2400 samples = 50ms)
-    if cap_occ > 2_400 {
-        let drop_n = (cap_occ - 960).min(mono_buf.len());
-        let _ = cap_cons.skip(drop_n);
-    }
+    let cap_live = cap_pull.pull(cap_cons, mono_buf);
 
     match sc {
         SoundCheckMode::LoopRecord => {
-            if loop_buf.push_record(mono_buf) {
+            if cap_live && loop_buf.push_record(mono_buf) {
                 loop_buf.start_play();
                 state.set_soundcheck(SoundCheckMode::LoopPlay);
                 sc = SoundCheckMode::LoopPlay;
@@ -841,9 +854,7 @@ fn process_render_block(
     dsp.process_block(mono_buf, &params, bypass);
 
     if matches!(sc, SoundCheckMode::Sidetone | SoundCheckMode::LoopPlay) {
-        for &s in mono_buf.iter() {
-            let _ = mon_prod.try_push(s);
-        }
+        let _ = mon_prod.push_slice(mono_buf);
     }
 
     let prog = loop_buf.progress(sc == SoundCheckMode::LoopRecord);
@@ -863,7 +874,8 @@ fn monitor_loop(
 ) {
     let _com = ComGuard::init();
     let _mmcss = MmcssGuard::boost();
-    let mut mono_buf = [0.0_f32; 4096];
+    let mut mono_buf = [0.0_f32; 2048];
+    let mut pull_tmp = [0.0_f32; 4096];
 
     while !stop.load(Ordering::Relaxed) {
         let sc = state.soundcheck();
@@ -874,7 +886,7 @@ fn monitor_loop(
             if occ > 0 {
                 let _ = mon_cons.skip(occ);
             }
-            thread::sleep(Duration::from_millis(40));
+            thread::sleep(Duration::from_millis(15));
             continue;
         }
 
@@ -917,15 +929,21 @@ fn monitor_loop(
             inv.active_monitor_name = info.name;
         }
 
+        prime_silence(&ren_client, buf_frames, fmt);
         if unsafe { client.Start() }.is_err() {
             thread::sleep(Duration::from_millis(300));
             continue;
         }
         state.monitor_connected.store(true, Ordering::Relaxed);
 
+        // Drop samples queued while WASAPI monitor device was opening
+        let occ = mon_cons.occupied_len();
+        if occ > RING_TARGET_SAMPLES {
+            let _ = mon_cons.skip(occ - RING_TARGET_SAMPLES);
+        }
+
+        let mut mon_pull = JitterPull::new(RING_TARGET_SAMPLES, RING_MAX_SAMPLES);
         let mut resampler = DriftResampler::new(TARGET_SAMPLE_RATE, fmt.sample_rate);
-        let (mut rs_prod, mut rs_cons) = AudioRing::split(8192);
-        let mut pull_tmp = [0.0_f32; 4096];
 
         while !stop.load(Ordering::Relaxed)
             && generation.load(Ordering::Relaxed) == gen_now
@@ -947,28 +965,13 @@ fn monitor_loop(
                 continue;
             }
 
-            if fmt.sample_rate == TARGET_SAMPLE_RATE {
-                let occ = pull_mono_with_underrun(&mut mon_cons, &mut mono_buf[..frames]);
-                if occ > 2_400 {
-                    let _ = mon_cons.skip(occ - 960);
-                }
-            } else {
-                let need = ((frames as f64 * f64::from(TARGET_SAMPLE_RATE)
-                    / f64::from(fmt.sample_rate))
-                .ceil() as usize)
-                    .clamp(1, pull_tmp.len());
-                let _ = pull_mono_with_underrun(&mut mon_cons, &mut pull_tmp[..need]);
-                resampler.push_resampled(&pull_tmp[..need], &mut rs_prod);
-                let _ = pull_mono_with_underrun(&mut rs_cons, &mut mono_buf[..frames]);
-            }
+            let occ = mon_cons.occupied_len();
+            resampler.update_drift(occ, RING_TARGET_SAMPLES);
+            let need = resampler.needed_input(frames).min(pull_tmp.len());
+            let _ = mon_pull.pull(&mut mon_cons, &mut pull_tmp[..need]);
+            resampler.resample_exact(&pull_tmp[..need], &mut mono_buf[..frames]);
 
-            let Ok(dst) = (unsafe { ren_client.GetBuffer(frames as u32) }) else {
-                break;
-            };
-            for (i, &s) in mono_buf[..frames].iter().enumerate() {
-                write_duplicated_mono(dst, i, s, fmt);
-            }
-            if unsafe { ren_client.ReleaseBuffer(frames as u32, 0) }.is_err() {
+            if !write_render_frames(&ren_client, &mono_buf[..frames], true, fmt) {
                 break;
             }
         }
