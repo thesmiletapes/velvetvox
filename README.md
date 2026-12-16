@@ -1,6 +1,14 @@
 # VELVETVOX
 
+[![CI](https://github.com/thesmiletapes/velvetvox/actions/workflows/ci.yml/badge.svg)](https://github.com/thesmiletapes/velvetvox/actions/workflows/ci.yml)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6?style=flat)
+![Rust](https://img.shields.io/badge/rust-1.85%2B%20(2024)-B7410E?style=flat)
+![DSP](https://img.shields.io/badge/audio-48%20kHz%20zero--lookahead-27AE60?style=flat)
+![License](https://img.shields.io/badge/license-MIT-3DAEE9?style=flat)
+
 Легкое нативное Windows-приложение на Rust для обработки голоса с околонулевой задержкой в реальном времени. Забирает моно-сигнал с микрофона через внешнюю звуковую карту или USB-вход, пропускает через 8-звенную `f32` DSP-цепочку на частоте `48 000 Гц` и подает дублированный моно (`L = R`) на виртуальный микрофон `VB-Cable` (`CABLE Input`).
+
+![Интерфейс VelvetVox](docs/assets/screenshot.png)
 
 ## ТРЕБОВАНИЯ И ПОДГОТОВКА
 
