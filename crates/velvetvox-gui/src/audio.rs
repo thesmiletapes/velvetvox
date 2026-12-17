@@ -256,6 +256,16 @@ fn find_device(
     }
 }
 
+/// Avoid sub-5 ms or 1-frame-fundamental virtual engine periods (e.g. VB-Cable 128 frames)
+/// that starve under scheduling jitter; fall back to the endpoint's default period.
+fn select_shared_period(default_period: u32, fundamental_period: u32, min_period: u32) -> u32 {
+    if min_period >= 240 && fundamental_period >= 64 {
+        min_period
+    } else {
+        default_period.max(min_period)
+    }
+}
+
 fn open_low_latency_client(
     device: &IMMDevice,
     event_handle: HANDLE,
@@ -282,10 +292,11 @@ fn open_low_latency_client(
             .is_ok()
             && min_period > 0
         {
+            let period = select_shared_period(default_period, fundamental_period, min_period);
             client
                 .InitializeSharedAudioStream(
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    min_period,
+                    period,
                     mix_ptr,
                     None,
                 )
@@ -414,7 +425,7 @@ impl Drop for AudioEngine {
     }
 }
 
-const RING_TARGET_SAMPLES: usize = 720; // 15 ms @ 48 kHz jitter margin
+const RING_TARGET_SAMPLES: usize = 960; // 20 ms @ 48 kHz jitter margin (covers 10 ms capture packets)
 const RING_MAX_SAMPLES: usize = 2_400; // 50 ms @ 48 kHz ceiling
 
 #[inline]
@@ -978,5 +989,20 @@ fn monitor_loop(
 
         let _ = unsafe { client.Stop() };
         state.monitor_connected.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_shared_period;
+
+    #[test]
+    fn shared_period_avoids_tiny_virtual_periods() {
+        // VB-Cable reports default=480, fundamental=1, min=128 (2.67 ms) -> pick 480 (10 ms)
+        assert_eq!(select_shared_period(480, 1, 128), 480);
+        // Focusrite reports default=441, fundamental=441, min=441 -> keeps 441
+        assert_eq!(select_shared_period(441, 441, 441), 441);
+        // Real 5 ms hardware driver stays at low latency
+        assert_eq!(select_shared_period(480, 240, 240), 240);
     }
 }
